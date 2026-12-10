@@ -1,0 +1,47 @@
+minimum_pre_commit_version: "4.4.0"
+
+fail_fast: false
+
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-lint
+        name: Ruff linting
+        entry: uv run --locked ruff check .
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+
+      - id: ruff-format
+        name: Ruff formatting
+        entry: uv run --locked ruff format --check .
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+
+      - id: mypy
+        name: Strict static type checking
+        entry: uv run --locked mypy src tests scripts
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+
+      - id: pytest
+        name: Automated test suite
+        entry: uv run --locked pytest
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+
+      - id: dependency-lock
+        name: Dependency lockfile integrity
+        entry: uv lock --check
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+
+      - id: detect-secrets
+        name: Detect potentially exposed credentials
+        entry: uv run --locked detect-secrets-hook
+        language: unsupported
+        types: [text]

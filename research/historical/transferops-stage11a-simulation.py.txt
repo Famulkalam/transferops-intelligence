@@ -1,0 +1,455 @@
+"""Stage 11A: finite-horizon investigation queue simulation (standard library).
+
+Assumption-based, not measured brokerage savings. No financial writes, no model
+calls, no locked population access. Business time excludes evenings/weekends.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import heapq
+import io
+import json
+import math
+import os
+import random
+import statistics
+import subprocess
+import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+VERSION = "stage11a-queue-pilot-v1"
+SEED = 20261211
+DAYS = 30
+DAY = 420
+HORIZON = DAYS * DAY
+REPLICATIONS = 30
+ANALYSTS = 4
+HOURLY_COST = 25
+LOADS = (80, 120, 180)
+# reason: (snapshot count, severity rank, initial triangular minutes
+# low/mode/high, follow-up probability, follow-up triangular minutes,
+# assumed external wait triangular BUSINESS minutes, internal service target days)
+MIX = {
+    "AWAITING_SETTLEMENT": (275, 3, (2, 4, 7), .15, (2, 4, 6), (60, 210, 420), 3),
+    "PARTIALLY_SETTLED": (826, 3, (3, 5, 9), .25, (2, 4, 7), (60, 210, 420), 3),
+    "ELIGIBILITY_REVIEW": (2957, 2, (6, 11, 19), .35, (4, 7, 12), (60, 420, 840), 3),
+    "MISSING_EXTERNAL_EVIDENCE": (489, 0, (7, 12, 20), .75, (4, 7, 12), (60, 210, 840), 2),
+    "MISSING_INTERNAL_POSTING": (528, 0, (6, 10, 18), .45, (3, 6, 10), (30, 120, 420), 2),
+    "QUANTITY_OR_AMOUNT_MISMATCH": (1638, 0, (9, 16, 27), .50, (5, 8, 15), (30, 210, 420), 2),
+    "OVERDUE_PARTIAL": (807, 1, (6, 10, 18), .65, (4, 7, 12), (60, 210, 840), 2),
+    "OVER_DELIVERY": (505, 0, (10, 18, 30), .60, (6, 10, 18), (60, 210, 840), 2),
+}
+# (priority dispatch, assumed initial handling reduction, automation retry probability,
+# analyst retry minutes). Follow-up work and counterparty delay are unchanged.
+POLICIES = {
+    "manual_fifo": (False, 0., 0., 0),
+    "priority_only": (True, 0., 0., 0),
+    "automation_no_savings": (True, 0., .03, 3),
+    "automation_20pct": (True, .20, .03, 3),
+    "automation_40pct": (True, .40, .03, 3),
+}
+REPORTS = {
+    "development": (6016, "69f356c6699b048ba142bfafbc8fab23263e7c3b6174e2db83a24e34c339ad66"),  # pragma: allowlist secret
+    "validation": (2009, "63556e5149fe1bf516b41fc53e58e66bc084be3aee06d88c1e04e08d6c9e039f"),  # pragma: allowlist secret
+}
+REASONS_BY_SPLIT = {
+    "development": (218, 607, 2192, 393, 380, 1237, 610, 379),
+    "validation": (57, 219, 765, 96, 148, 401, 197, 126),
+}
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def canonical(data: object) -> bytes:
+    return (json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+
+
+def git(root: Path, *args: str) -> bytes:
+    return subprocess.check_output(["git", *args], cwd=root)
+
+
+def snapshot(root: Path) -> dict:
+    status = git(root, "status", "--porcelain")
+    require(not git(root, "diff", "--name-only"), "Unstaged tracked changes")
+    require(not any(x.startswith(b"??") for x in status.splitlines()), "Untracked files")
+    require(not git(root, "ls-files", "data/generated"), "Generated data is tracked")
+    return {"head": git(root, "rev-parse", "HEAD").decode().strip(),
+            "index_diff_sha256": sha(git(root, "diff", "--cached", "--binary")),
+            "status": status.decode()}
+
+
+def verify_inputs(root: Path) -> dict:
+    paths = ["data/generated/stage10a/evaluation.json", "data/generated/stage9a/summary.json",
+             "data/generated/stage9b/model_receipt.json", "data/generated/stage9c/comparison.json"]
+    paths += [f"data/generated/stage9a/{s}_evidence.jsonl" for s in REPORTS]
+    raw = {p: (root/p).read_bytes() for p in paths}
+    receipt = json.loads(raw[paths[0]])
+    q = receipt["summary"]
+    require(q["version"] == "stage10a-challenge-v1" and q["financial_cases"] == 720
+            and q["financial_failures"] == 0 and q["advisory_packets"] == 8025
+            and q["adversarial_proposals"] == 48150 and q["advisory_failures"] == 0
+            and q["locked_evaluated"] is False and q["model_calls"] == 0,
+            "Prior evaluation not accepted")
+    require(q["model_policy"] == "deterministic_default_llm_experimental", "Unexpected model policy")
+    require(q["prior_receipt_sha256"] == {p: sha(raw[p]) for p in paths[2:4]}, "AI receipt changed")
+    allowed_sources = {"configs/scenario_register.csv", "src/transferops/intelligence/evidence.py",
+                       "src/transferops/operations/advanced.py",
+                       "src/transferops/operations/reconciliation.py"}
+    require(set(q["source_sha256"]) == allowed_sources, "Unexpected prior source scope")
+    for p, h in q["source_sha256"].items():
+        require(sha((root/p).read_bytes()) == h, f"Stage 10A source changed: {p}")
+    summary = json.loads(raw[paths[1]])
+    require(summary["locked_evaluated"] is False and summary["model_calls"] == 0,
+            "Unexpected advisory scope")
+    mix = Counter()
+    splits = {}
+    for split, (count, fingerprint) in REPORTS.items():
+        p = f"data/generated/stage9a/{split}_evidence.jsonl"
+        require(sha(raw[p]) == fingerprint == summary[split]["report_hash"]
+                == receipt["advisory"][split]["report_sha256"], f"Evidence changed: {split}")
+        rows = [json.loads(line) for line in raw[p].splitlines()]
+        require(len(rows) == count == summary[split]["items"], "Count mismatch")
+        ids = set()
+        reasons = Counter()
+        for row in rows:
+            e = row["evidence"]
+            packet_bytes = json.dumps(e, sort_keys=True, separators=(",", ":"),
+                                      allow_nan=False).encode()
+            require(sha(packet_bytes) == row["packet_id"] and row["packet_id"] not in ids,
+                    "Duplicate or corrupted packet")
+            ids.add(row["packet_id"])
+            require(e["split"] == split and e["run_id"] == summary[split]["run_id"]
+                    and e["decision_hash"] == summary[split]["decision_hash"], "Packet scope changed")
+            require(e["reason"] in MIX and e["severity"] == ("CRITICAL", "HIGH", "REVIEW", "MONITOR")[MIX[e["reason"]][1]],
+                    "Unexpected reason/severity")
+            require(row["baseline_advice"]["financial_closure_authorised"] is False,
+                    "Unexpected closure authorisation")
+            reasons[e["reason"]] += 1
+        require(dict(reasons) == dict(zip(MIX, REASONS_BY_SPLIT[split], strict=True)),
+                f"Reason distribution changed: {split}")
+        require(dict(reasons) == receipt["advisory"][split]["reasons"], "Challenge reason mismatch")
+        mix.update(reasons)
+        splits[split] = dict(reasons)
+    require(dict(mix) == {k: v[0] for k, v in MIX.items()}, "Total workload mix mismatch")
+    return {"sha256": {p: sha(b) for p, b in raw.items()}, "reason_counts": dict(mix),
+            "split_counts": splits, "source_sha256": q["source_sha256"]}
+
+
+@dataclass(frozen=True)
+class Case:
+    arrival: float
+    reason: str
+    initial: float
+    followup: float
+    delay: float
+    retry_draw: float
+    due: float
+    priority: int
+
+
+def tri(rng: random.Random, spec: tuple[int, int, int]) -> float:
+    a, mode, b = spec
+    return rng.triangular(a, b, mode)
+
+
+def workload(load: int, seed: int, horizon: float = HORIZON) -> list[Case]:
+    rng = random.Random(seed)
+    t = 0.
+    cases = []
+    while True:
+        t += rng.expovariate(load/DAY)
+        if t >= horizon:
+            return cases
+        reason = rng.choices(tuple(MIX), weights=[v[0] for v in MIX.values()])[0]
+        _, rank, initial, p, followup, delay, due = MIX[reason]
+        work = tri(rng, initial)
+        again = rng.random() < p
+        second = tri(rng, followup)
+        waiting = tri(rng, delay)
+        cases.append(Case(t, reason, work, second if again else 0.,
+                          waiting if again else 0., rng.random(), t+due*DAY, rank))
+
+
+def percentile(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    index = (len(s)-1)*p
+    lo = int(index)
+    return s[lo] + (s[min(lo+1, len(s)-1)]-s[lo])*(index-lo)
+
+
+def simulate(cases: list[Case], policy: tuple[bool, float, float, int],
+             analysts: int = ANALYSTS, horizon: float = HORIZON) -> dict:
+    priority, saving, retry_probability, retry_minutes = policy
+    require(analysts > 0 and horizon > 0 and 0 <= saving < 1 and 0 <= retry_probability <= 1
+            and retry_minutes >= 0, "Invalid simulation configuration")
+    require(all(0 <= c.arrival < horizon and c.initial > 0 and c.followup >= 0 and c.delay >= 0
+                and c.due >= c.arrival and 0 <= c.retry_draw < 1 for c in cases), "Invalid cases")
+    # Event tuple: time, kind (finish before ready), case ID, visit.
+    events = [(c.arrival, 1, i, 0) for i, c in enumerate(cases)]
+    heapq.heapify(events)
+    ready: list[tuple[int, float, int, int]] = []
+    free = analysts
+    completed = {}
+    running = set()
+    queued = set()
+    # Track work/arrival conservation and backlog integral until fixed horizon.
+    arrived = backlog = peak = 0
+    last = area = busy = 0.
+    retry_count = 0
+    starts = 0
+    initial_started = set()
+    followup_started = set()
+    while events and events[0][0] <= horizon:
+        t = events[0][0]
+        area += backlog*(t-last)
+        last = t
+        # Process all simultaneous events before dispatch.
+        while events and events[0][0] == t:
+            _, kind, i, visit = heapq.heappop(events)
+            c = cases[i]
+            if kind == 0:
+                require((i, visit) in running, "Unmatched service completion")
+                running.remove((i, visit))
+                free += 1
+                if visit == 0 and c.followup > 0:
+                    heapq.heappush(events, (t+c.delay, 1, i, 1))
+                else:
+                    require(i not in completed, "Duplicate completion")
+                    completed[i] = t
+                    backlog -= 1
+            else:
+                require((i, visit) not in queued, "Duplicate ready event")
+                queued.add((i, visit))
+                heapq.heappush(ready, (c.priority if priority else 0, t, i, visit))
+                if visit == 0:
+                    arrived += 1
+                    backlog += 1
+                    peak = max(peak, backlog)
+        while free and ready and t < horizon:
+            _, _, i, visit = heapq.heappop(ready)
+            c = cases[i]
+            queued.remove((i, visit))
+            require((i, visit) not in running, "Duplicate start")
+            started = initial_started if visit == 0 else followup_started
+            require(i not in started, "Repeated service visit")
+            started.add(i)
+            duration = c.initial*(1-saving) if visit == 0 else c.followup
+            if visit == 0 and c.retry_draw < retry_probability:
+                duration += retry_minutes
+                retry_count += 1
+            free -= 1
+            starts += 1
+            running.add((i, visit))
+            end = t+duration
+            busy += min(end, horizon)-t
+            heapq.heappush(events, (end, 0, i, visit))
+        require(0 <= free <= analysts and free+len(running) == analysts and backlog >= 0,
+                "Resource conservation failure")
+    area += backlog*(horizon-last)
+    require(arrived == len(cases) and arrived == len(completed)+backlog,
+            "Population conservation failure")
+    require(0 <= busy <= analysts*horizon+1e-7, "Capacity conservation failure")
+    elapsed = [t-cases[i].arrival for i,t in completed.items()]
+    due = [i for i,c in enumerate(cases) if c.due <= horizon]
+    missed = sum(completed.get(i, math.inf) > cases[i].due for i in due)
+    critical_due = [i for i in due if cases[i].priority == 0]
+    critical_missed = sum(completed.get(i, math.inf) > cases[i].due for i in critical_due)
+    # Work includes partially processed cases; equal staffing payroll stays equal.
+    result = {"arrivals": arrived, "completed": len(completed), "end_backlog": backlog,
+            "peak_backlog": peak, "mean_backlog": area/horizon,
+            "busy_hours": busy/60, "utilisation_pct": 100*busy/(analysts*horizon),
+            "completed_per_analyst_day": len(completed)/(analysts*horizon/DAY),
+            "median_completed_business_minutes": percentile(elapsed, .5),
+            "p90_completed_business_minutes": percentile(elapsed, .9),
+            "due_by_horizon": len(due), "missed_due": missed,
+            "missed_due_pct": 100*missed/len(due) if due else None,
+            "critical_due_by_horizon": len(critical_due), "critical_missed_due": critical_missed,
+            "critical_missed_due_pct": 100*critical_missed/len(critical_due) if critical_due else None,
+            "busy_labour_value_gbp": busy/60*HOURLY_COST,
+            "staffing_cost_gbp": analysts*horizon/60*HOURLY_COST,
+            "retry_overheads_started": retry_count, "service_visits_started": starts}
+    for rank, label in enumerate(("critical", "high", "review", "monitor")):
+        group = [i for i,c in enumerate(cases) if c.priority == rank]
+        eligible = [i for i in group if cases[i].due <= horizon]
+        result[f"{label}_end_backlog"] = sum(i not in completed for i in group)
+        result[f"{label}_missed_due_pct"] = (
+            100*sum(completed.get(i, math.inf) > cases[i].due for i in eligible)/len(eligible)
+            if eligible else None)
+    require(sum(result[f"{label}_end_backlog"] for label in
+                ("critical", "high", "review", "monitor")) == backlog, "Severity conservation failure")
+    return result
+
+
+def mean_ci(values: list[float]) -> dict:
+    mean = statistics.mean(values)
+    # Exact t multiplier for 30 replications, approximate normality of replication means.
+    require(len(values) == REPLICATIONS, "Unexpected replication count")
+    half = 2.04523*statistics.stdev(values)/math.sqrt(len(values))
+    return {"mean": mean, "ci95_low": mean-half, "ci95_high": mean+half}
+
+
+def evaluate() -> tuple[list[dict], list[dict]]:
+    rows = []
+    metrics = ("completed", "end_backlog", "peak_backlog", "mean_backlog", "busy_hours",
+               "utilisation_pct", "completed_per_analyst_day", "median_completed_business_minutes",
+               "p90_completed_business_minutes", "missed_due_pct", "critical_missed_due_pct",
+               "busy_labour_value_gbp", "staffing_cost_gbp", "retry_overheads_started",
+               "critical_end_backlog", "high_end_backlog", "review_end_backlog", "monitor_end_backlog",
+               "high_missed_due_pct", "review_missed_due_pct", "monitor_missed_due_pct")
+    for load in LOADS:
+        for replication in range(REPLICATIONS):
+            seed = SEED + replication  # same random stream across policy arms (and loads)
+            cases = workload(load, seed)
+            for name, policy in POLICIES.items():
+                result = simulate(cases, policy)
+                rows.append({"arrivals_per_day_assumed": load, "replication": replication+1,
+                             "seed": seed, "policy": name, **result})
+    summary = []
+    for load in LOADS:
+        base = [r for r in rows if r["arrivals_per_day_assumed"] == load and r["policy"] == "manual_fifo"]
+        for name in POLICIES:
+            arm = [r for r in rows if r["arrivals_per_day_assumed"] == load and r["policy"] == name]
+            require([r["arrivals"] for r in arm] == [r["arrivals"] for r in base],
+                    "Common workload mismatch")
+            summary.append({"arrivals_per_day_assumed": load, "policy": name,
+                            "arrivals_mean": statistics.mean(r["arrivals"] for r in arm),
+                            "metrics": {m: mean_ci([float(r[m]) for r in arm]) for m in metrics},
+                            "paired_difference_vs_manual": {
+                                m: mean_ci([float(a[m])-float(b[m]) for a,b in zip(arm, base, strict=True)])
+                                for m in metrics}})
+    require(len(rows) == len(LOADS)*len(POLICIES)*REPLICATIONS, "Replication conservation failure")
+    return rows, summary
+
+
+def preserve(path: Path, data: bytes) -> None:
+    require(path.resolve() == path, "Unexpected output path")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                require(path.read_bytes() == data, f"Existing report differs: {path.name}")
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def self_test() -> None:
+    fifo = POLICIES["manual_fifo"]
+    def c(t: float, first: float, second: float = 0., delay: float = 0.,
+          priority: int = 0, due: float = 99.) -> Case:
+        return Case(t, "fixture", first, second, delay, .5, due, priority)
+    def check(actual: dict, expected: dict) -> None:
+        for k, v in expected.items():
+            require(math.isclose(actual[k], v, rel_tol=1e-10, abs_tol=1e-10), f"Fixture {k}: {actual[k]} != {v}")
+    # Empty queue, one job, queued jobs, two workers, delayed follow-up,
+    # censored job, unresolved due job, exact due boundary, priority dispatch.
+    check(simulate([], fifo, 1, 10), {"completed": 0, "busy_hours": 0, "mean_backlog": 0})
+    check(simulate([c(0,4)], fifo, 1, 10), {"completed": 1, "mean_backlog": .4, "busy_hours": 4/60})
+    check(simulate([c(0,4),c(1,4)], fifo, 1, 10), {"completed": 2, "peak_backlog": 2,
+                                                        "median_completed_business_minutes": 5.5, "mean_backlog": 1.1})
+    check(simulate([c(0,4),c(1,4)], fifo, 2, 10), {"completed": 2, "mean_backlog": .8})
+    check(simulate([c(0,2,3,4)], fifo, 1, 10), {"completed": 1, "busy_hours": 5/60,
+                                                    "median_completed_business_minutes": 9})
+    check(simulate([c(0,12,due=5)], fifo, 1, 10), {"completed": 0, "end_backlog": 1,
+                                                       "missed_due": 1, "utilisation_pct": 100})
+    check(simulate([c(0,4,due=4)], fifo, 1, 10), {"missed_due": 0, "due_by_horizon": 1})
+    # First visit runs until 4; priority job that arrived later gets next service.
+    queue = [c(0,4),c(1,4,priority=3,due=7),c(2,2,priority=0,due=6)]
+    check(simulate(queue, fifo, 1, 10), {"missed_due": 2, "critical_missed_due": 1})
+    check(simulate(queue, POLICIES["priority_only"], 1, 10), {"missed_due": 1, "critical_missed_due": 0})
+    check(simulate([c(0,4)], (False,.5,1.,3), 1, 10), {"busy_hours": 5/60, "retry_overheads_started": 1})
+    require(workload(120, SEED) == workload(120, SEED), "Workload replay differs")
+    sample = workload(120, SEED)
+    require(simulate(sample, fifo) == simulate(sample, fifo), "Simulation replay differs")
+    require(sum(v[0] for v in MIX.values()) == 8025, "Mix conservation failure")
+    print("[PASS] 12 analytic/replay fixtures and workload mix conservation")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    self_test()
+    if args.self_test:
+        return
+    require(args.root is not None, "--root is required")
+    root = args.root.resolve()
+    require(git(root,"rev-parse","--show-toplevel").decode().strip() == str(root), "Wrong repository")
+    before = snapshot(root)
+    require(before["head"].startswith("2518be6"), "Unexpected checkpoint")
+    expected = {"Makefile", "docs/development_log.md", "docs/intelligence_stage9b.md",
+                "scripts/run_local_model_pilot.py", "src/transferops/intelligence/model_pilot.py",
+                "tests/unit/test_local_model_pilot.py"}
+    require(set(git(root,"diff","--cached","--name-only").decode().splitlines()) == expected,
+            "Unexpected staged file set")
+    inputs = verify_inputs(root)
+    print("[PASS] Stage 10A receipts, source hashes and all 8,025 evidence packet identities verified")
+    output = root/"data/generated/stage11a"
+    for name in ("replications.csv", "summary.json"):
+        path = output/name
+        require(path.resolve() == path, "Unexpected report path")
+        subprocess.run(["git","check-ignore","-q","--no-index",str(path.relative_to(root))], cwd=root, check=True)
+    rows, summary = evaluate()
+    require(before == snapshot(root) and inputs == verify_inputs(root), "Repository or accepted evidence changed")
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    csv_bytes = stream.getvalue().encode()
+    report = {"version": VERSION, "scope": "assumption_based_investigation_queue_pilot",
+              "script_sha256": sha(Path(__file__).read_bytes()), "inputs": inputs, "checkpoint": before,
+              "locked_evaluated": False, "model_calls": 0, "financial_writes": 0,
+              "replications": len(rows), "paired_replications_per_load": REPLICATIONS,
+              "replications_sha256": sha(csv_bytes), "assumptions": {
+                  "days": DAYS, "business_minutes_per_day": DAY, "analysts": ANALYSTS,
+                  "hourly_cost_gbp": HOURLY_COST, "daily_arrival_rates": LOADS,
+                  "initial_condition": "empty queue; no warmup; finite horizon",
+                  "arrival_model": "Poisson on compressed business-time axis",
+                  "mix_source": "synthetic point-in-time investigation reason mix, not arrival estimates",
+                  "deadline_model": "hypothetical internal investigation targets, NOT transfer deadlines",
+                  "service_model": "nonpreemptive analysts; one optional delayed follow-up; no separate night shifts",
+                  "policy_model": "priority by severity, FIFO within severity; no aging override",
+                  "mix_fields": ["count", "rank", "initial_low_mode_high", "followup_probability",
+                                 "followup_low_mode_high", "delay_low_mode_high", "internal_target_days"],
+                  "mix": MIX, "policy_fields": ["priority", "initial_saving", "retry_probability", "retry_minutes"],
+                  "policies": POLICIES,
+                  "ai_policy": "experimental only; no assumed AI benefits",
+                  "uncertainty": "paired t intervals over 30 common-random-number replications; conditional on assumptions",
+                  "cost": "busy time valued at assumed rate; fixed staffing cost equal; not realised savings",
+                  "censoring": "latencies for completed cases only; backlog and overdue unfinished reported separately"},
+              "results": summary}
+    preserve(output/"replications.csv", csv_bytes)
+    preserve(output/"summary.json", canonical(report))
+    print("load | policy | arrivals | complete | end backlog | critical miss % | utilisation %")
+    for r in summary:
+        m = r["metrics"]
+        print(f'{r["arrivals_per_day_assumed"]:3} | {r["policy"]:23} | {r["arrivals_mean"]:7.1f} | '
+              f'{m["completed"]["mean"]:8.1f} | {m["end_backlog"]["mean"]:9.1f} | '
+              f'{m["critical_missed_due_pct"]["mean"]:8.2f} | {m["utilisation_pct"]["mean"]:8.2f}')
+    print("[PASS] 450 policy replications; case and analyst capacity conservation")
+    print("[PASS] Inputs and staged repository unchanged; no locked population or LLM access")
+    print("ALL STAGE 11A ASSUMPTION-BASED SIMULATION PILOT CONTROLS PASSED")
+    print(f"Report: {output/'summary.json'}")
+
+
+if __name__ == "__main__":
+    main()

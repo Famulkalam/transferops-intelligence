@@ -1,0 +1,241 @@
+"""Read-only acceptance witness for the Stage 12B browser review demo.
+Prepare one fresh synthetic validation item, then verify its two UI actions.
+No HTTP POSTs, SQL writes, credentials in outputs, or repository modifications.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+from decimal import Decimal
+from pathlib import Path
+
+BASE = 'http://127.0.0.1:8766'
+ACTOR = 'SYNTHETIC-LOCAL-ANALYST'
+AMOUNTS = ('expected', 'external', 'internal', 'residual_external',
+           'residual_internal', 'residual_cross')
+NOTES = ('Stage 12B browser demo: acknowledge missing internal posting.',
+         'Stage 12B browser demo: escalate for custody evidence; no financial clearance.')
+ACTIONS = ('ACKNOWLEDGE', 'ESCALATE')
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def encode(obj):
+    return (json.dumps(obj, default=str, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
+
+
+def digest(obj):
+    return hashlib.sha256(encode(obj)).hexdigest()
+
+
+def git(root, *args):
+    return subprocess.check_output(['git', *args], cwd=root)
+
+
+def checkpoint(root):
+    require(not git(root, 'diff', '--name-only'), 'Unstaged tracked changes')
+    status = git(root, 'status', '--porcelain')
+    require(not any(x.startswith(b'??') for x in status.splitlines()), 'Untracked files present')
+    require(not git(root, 'ls-files', 'data/generated', '.env.stage2'), 'Local data tracked')
+    return {'head': git(root, 'rev-parse', 'HEAD').decode().strip(),
+            'index_diff_sha256': hashlib.sha256(git(root, 'diff', '--cached', '--binary')).hexdigest(),
+            'status': status.decode()}
+
+
+def sources(root):
+    names = ('stage34b2/summary.json', 'stage9a/validation_evidence.jsonl',
+             'stage12a/receipt.json', 'stage12a/dashboard.html',
+             'stage11a/summary.json', 'stage10a/evaluation.json',
+             'stage9b/model_receipt.json', 'stage9c/comparison.json')
+    return {n: hashlib.sha256((root/'data/generated'/n).read_bytes()).hexdigest() for n in names}
+
+
+def save(path, obj):
+    if path.exists():
+        require(path.read_bytes() == encode(obj), 'Existing receipt differs; preserve it')
+    else:
+        with path.open('xb') as f:
+            f.write(encode(obj))
+
+
+def get(client, path):
+    r = client.get(path)
+    require(r.status_code == 200, f'Unexpected HTTP {r.status_code}: {path}')
+    return r.json()
+
+
+def read_state(engine, run, item=None):
+    from sqlalchemy import text
+    with engine.connect() as conn, conn.begin():
+        conn.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
+        other = []
+        chosen = []
+        for split in ('development', 'validation'):
+            schema = 'ops_' + split
+            rows = conn.execute(text(f'''SELECT run_id,item_id,sequence,command_id,actor,
+                action,note,recorded_at FROM {schema}.investigation_reviews
+                ORDER BY run_id,item_id,sequence''')).mappings()
+            for raw in rows:
+                row = dict(raw)
+                if split == 'validation' and row['run_id'] == run and row['item_id'] == item:
+                    chosen.append(row)
+                else:
+                    other.append({'split': split, **row})
+        return chosen, other
+
+
+def sql_evidence(engine, run, item):
+    from sqlalchemy import text
+    with engine.connect() as conn, conn.begin():
+        conn.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
+        result = conn.execute(text('''SELECT q.item_id,q.transfer_id,q.instruction_id,
+             q.reason,q.severity,a.decision_hash,t.closure_authorised,
+             i.expected,i.external,i.internal,i.residual_external,i.residual_internal,
+             i.residual_cross,i.outcome,i.financial_match
+             FROM ops_validation.investigation_items q
+             JOIN ops_validation.assessment_runs a USING (run_id)
+             JOIN ops_validation.transfer_assessments t USING (run_id,transfer_id)
+             JOIN ops_validation.instruction_assessments i USING (run_id,instruction_id)
+             WHERE q.run_id=:run AND q.item_id=:item'''), {'run':run,'item':item}).mappings().one()
+        return json.loads(encode(dict(result)))
+
+
+def select_packet(root, run, decision, other):
+    excluded = {r['item_id'] for r in other if r['split']=='validation' and r['run_id']==run}
+    lines = (root/'data/generated/stage9a/validation_evidence.jsonl').read_bytes().splitlines()
+    candidates = []
+    for line in lines:
+        row = json.loads(line)
+        e = row['evidence']
+        if (e['run_id']==run and e['decision_hash']==decision and e['severity']=='CRITICAL'
+                and e['reason']=='MISSING_INTERNAL_POSTING' and e['item_id'] not in excluded
+                and e['transfer_id']!='V-TR-001242' and e['facts']['instruction']):
+            candidates.append(row)
+    require(bool(candidates), 'No untouched critical missing-internal-posting investigation')
+    return min(candidates, key=lambda row: row['evidence']['item_id'])
+
+
+def compare_financial(packet, sql, live, run, decision):
+    e = packet['evidence']
+    i = e['facts']['instruction']
+    require(sql['item_id']==e['item_id'] and sql['transfer_id']==e['transfer_id']
+            and sql['instruction_id']==i['instruction_id'] and sql['decision_hash']==decision,
+            'SQL evidence identity mismatch')
+    require(sql['severity']==e['severity']=='CRITICAL' and sql['reason']==e['reason']
+            ==sql['outcome']=='MISSING_INTERNAL_POSTING', 'SQL classification mismatch')
+    require(sql['closure_authorised'] is False and sql['financial_match'] is False,
+            'Unexpected financial authority')
+    require(live['run_id']==run and live['transfer']['transfer_id']==e['transfer_id']
+            and live['transfer']['closure_authorised'] is False, 'Live transfer identity mismatch')
+    require(any(q['item_id']==e['item_id'] for q in live['investigations']), 'Missing API queue item')
+    leg = next(x for x in live['instructions'] if x['instruction_id']==i['instruction_id'])
+    require(leg['financial_match'] is False and leg['outcome']==e['reason'], 'Live outcome mismatch')
+    for key in AMOUNTS:
+        require(Decimal(str(sql[key]))==Decimal(str(leg[key]))==Decimal(i['amounts'][key]),
+                f'Exact amount mismatch: {key}')
+    require(Decimal(sql['expected'])-Decimal(sql['external'])==Decimal(sql['residual_external'])
+            and Decimal(sql['expected'])-Decimal(sql['internal'])==Decimal(sql['residual_internal'])
+            and Decimal(sql['external'])-Decimal(sql['internal'])==Decimal(sql['residual_cross']),
+            'Residual invariant failure')
+
+
+def check_history(rows, live, item):
+    require(len(rows)<=2, 'Too many review rows')
+    ids = set()
+    for n, r in enumerate(rows):
+        require(r['sequence']==n+1 and r['actor']==ACTOR and r['action']==ACTIONS[n]
+                and r['note']==NOTES[n], 'Review differs from planned browser action')
+        require(bool(r['command_id']) and r['command_id'] not in ids and r['recorded_at'] is not None,
+                'Invalid review command identity')
+        ids.add(r['command_id'])
+    expected = [{k:str(r[k]) for k in ('item_id','sequence','actor','action','note','recorded_at')}
+                for r in rows]
+    actual = [{k:str(r[k]) for k in ('item_id','sequence','actor','action','note','recorded_at')}
+              for r in live['reviews'] if r['item_id']==item]
+    require(actual==expected, 'API and committed SQL review history differ')
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--root', type=Path, required=True)
+    p.add_argument('mode', choices=('prepare','verify'))
+    args=p.parse_args(); root=args.root.resolve()
+    from transferops.database.settings import make_engine
+    import httpx
+    out=root/'data/generated/stage12b'
+    for name in ('review_plan.json','review_acceptance.json'):
+        require(subprocess.run(['git','check-ignore','-q','--no-index',str(out/name)],cwd=root).returncode==0,
+                'Acceptance outputs not excluded from Git')
+    out.mkdir(parents=True,exist_ok=True)
+    path=out/'review_plan.json'
+    initial=checkpoint(root); inputs=sources(root)
+    dashboard=json.loads((root/'data/generated/stage12a/receipt.json').read_bytes())
+    require(initial==dashboard['provenance']['checkpoint'], 'Historical dashboard checkpoint changed')
+    require(inputs['stage12a/dashboard.html']==dashboard['dashboard_sha256'], 'Dashboard hash mismatch')
+    active=json.loads((root/'data/generated/stage34b2/summary.json').read_bytes())['validation']
+    run,decision=active['run_id'],active['decision_hash']
+    engine=make_engine(root)
+    try:
+        with httpx.Client(base_url=BASE,trust_env=False,timeout=30,
+                          headers={'X-TransferOps-Console':'1'}) as client:
+            require(client.get('/v1/validation/overview').status_code==401,'Missing session not rejected')
+            home=client.get('/');require(home.status_code==200,'Console unavailable')
+            require('const writeEnabled=true;' in home.text,'Restart console with --allow-reviews')
+            overview=get(client,'/v1/validation/overview')
+            require(overview['run_id']==run and overview['decision_hash']==decision
+                    and overview['investigation_items']==2009,'Live validation scope differs')
+            require(client.get('/v1/locked/overview').status_code==404,'Locked route exposed')
+            if path.exists():
+                plan=json.loads(path.read_bytes())
+                require(plan['checkpoint']==initial and plan['inputs']==inputs,'Plan inputs changed')
+                packet=plan['packet']
+            else:
+                require(args.mode=='prepare','Run prepare first')
+                _,other=read_state(engine,run)
+                packet=select_packet(root,run,decision,other)
+                plan=None
+            e=packet['evidence']; item=e['item_id']; transfer=e['transfer_id']
+            rows,other=read_state(engine,run,item)
+            sql=sql_evidence(engine,run,item)
+            live=get(client,f'/v1/validation/transfers/{transfer}')
+            compare_financial(packet,sql,live,run,decision)
+            check_history(rows,live,item)
+            frozen={k:v for k,v in live.items() if k!='reviews'}
+            current={'checkpoint':initial,'inputs':inputs,'packet':packet,'sql':sql,
+                     'other_reviews_sha256':digest(other),'live_financial_sha256':digest(frozen)}
+            if plan is None:
+                require(not rows,'Fresh investigation already reviewed')
+                save(path,current)
+            else:
+                require(plan==current,'Financial evidence or unrelated review history changed')
+            require(checkpoint(root)==initial and sources(root)==inputs,'Inputs changed during check')
+            print('Transfer:',transfer); print('Item ID:',item)
+            print('Existing planned review records:',len(rows))
+            if args.mode=='prepare':
+                for n in range(len(rows),2):
+                    print(ACTIONS[n]+': '+NOTES[n])
+                print('PLAN READY; NO REVIEW OR FINANCIAL WRITES PERFORMED')
+            else:
+                require(len(rows)==2,'Complete both planned actions in browser first')
+                receipt={'scope':'synthetic_validation_browser_review_readback',
+                         'item_id':item,'transfer_id':transfer,'run_id':run,
+                         'decision_hash':decision,'review_rows':json.loads(encode(rows)),
+                         'financial_evidence_unchanged':True,'unrelated_reviews_unchanged':True,
+                         'financial_closure_authorised':False,'plan_sha256':digest(current),
+                         'locked_evaluated':False,'model_calls':0}
+                save(out/'review_acceptance.json',receipt)
+                print('[PASS] Exactly two planned review records persisted in PostgreSQL')
+                print('[PASS] API history agrees with direct read-only SQL')
+                print('[PASS] All selected financial evidence and unrelated review rows unchanged')
+                print('ALL STAGE 12B REVIEW READBACK CONTROLS PASSED')
+    finally:
+        engine.dispose()
+
+
+if __name__=='__main__':
+    main()

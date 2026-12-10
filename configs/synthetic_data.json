@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "request_year": 2026,
+  "instrument_count": 500,
+  "counterparty_count": 10,
+  "splits": {
+    "development": {"transfers": 6000, "pairs": 2400, "seed": 20261210},
+    "validation": {"transfers": 2000, "pairs": 800, "seed": 20261211},
+    "locked": {"transfers": 2000, "pairs": 800, "seed": null}
+  }
+}

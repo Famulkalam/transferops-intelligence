@@ -1,0 +1,104 @@
+{
+  "scope": "Independent synthetic portfolio; not production or real-world validation",
+  "financial_evaluation": {
+    "all_transfers": 10000,
+    "all_instructions": 33336,
+    "all_canonical_events": 129472,
+    "raw_deliveries": 130874,
+    "repeated_deliveries": 1402,
+    "development_validation": {
+      "transfers": 8000,
+      "instructions": 26657,
+      "critical_detected": 3160,
+      "critical_total": 3160
+    },
+    "reserved": {
+      "transfers": 2000,
+      "instructions": 6679,
+      "canonical_events": 25978,
+      "critical_cases": 787,
+      "critical_detected": 787,
+      "critical_by_expected_outcome": {
+        "MISSING_EXTERNAL_EVIDENCE": {
+          "detected": 118,
+          "total": 118
+        },
+        "MISSING_INTERNAL_POSTING": {
+          "detected": 129,
+          "total": 129
+        },
+        "OVER_DELIVERY": {
+          "detected": 133,
+          "total": 133
+        },
+        "QUANTITY_OR_AMOUNT_MISMATCH": {
+          "detected": 407,
+          "total": 407
+        }
+      },
+      "residual_errors": 0,
+      "outcome_errors": 0,
+      "incorrect_financial_matches": 0,
+      "financial_match_flag_errors": 0,
+      "closure_authorised": 0
+    }
+  },
+  "engineering": {
+    "tests": 323,
+    "live_integration_tests": 20,
+    "coverage_stage": "13B.2 (package source only, not HTML or new launcher)",
+    "combined_pct": 94.94,
+    "branch_pct": 91.84,
+    "statement_pct": 95.95,
+    "reviewed_modules_meeting_90pct_branch": 12,
+    "reviewed_modules": 12,
+    "fresh_isolated_mac_trial": "323 passed, 1 deprecation warning"
+  },
+  "operations": {
+    "live_population": 8000,
+    "investigation_items": 8025,
+    "critical_items": 3160,
+    "corporate_action_candidates": 431,
+    "portfolio_missing_deadline_clock": 8000,
+    "separate_deadline_fixtures": 17,
+    "financial_challenges": 720,
+    "advisory_rejection_probes": 48150,
+    "historical_workflow_ids": 5
+  },
+  "simulation": {
+    "runs": 2160,
+    "groups": 72,
+    "replications_per_group": 30,
+    "historical_rows_reproduced": 450,
+    "hypothetical_moderate_improvement_pct": 20,
+    "medium_demand_manual_backlog": 571.5,
+    "medium_demand_moderate_backlog": 75.6,
+    "backlog_reduction_pct": 86.8,
+    "recommendations": [
+      {
+        "load": 80,
+        "feasible_options": 19,
+        "analysts": 3,
+        "policy": "automation_40pct",
+        "backlog": 32.06666666666667,
+        "utilisation_pct": 70.3528978189898
+      },
+      {
+        "load": 120,
+        "feasible_options": 10,
+        "analysts": 4,
+        "policy": "automation_40pct",
+        "backlog": 47.63333333333333,
+        "utilisation_pct": 78.85966305781255
+      },
+      {
+        "load": 180,
+        "feasible_options": 1,
+        "analysts": 6,
+        "policy": "automation_40pct",
+        "backlog": 67.8,
+        "utilisation_pct": 78.89744418094571
+      }
+    ]
+  }
+}

@@ -1,0 +1,102 @@
+scenario_id,category,severity,implementation_stage,rule_ids,setup,action,expected_result,closure_expectation,status
+SCN-001,ELIGIBILITY,INFO,3,BR-001;BR-002;BR-009;BR-016,Inbound Invest equity 100 whole shares; eligible same owner and authorised,Validate request and evidence,Accept for settlement; no cash instruction,UNCHANGED,PLANNED
+SCN-002,ELIGIBILITY,INFO,3,BR-002;BR-009;BR-014,Outbound Invest ETF partial 20 of 100 available units,Validate request and evidence,Accept for settlement; remaining 80 units retained,UNCHANGED,PLANNED
+SCN-003,ELIGIBILITY,INFO,3,BR-003;BR-006;BR-011,Inbound Stocks ISA cash GBP 12500.00 and 100 eligible shares,Validate mixed request,Eligible in principle; both instructions required,UNCHANGED,PLANNED
+SCN-004,ELIGIBILITY,INFO,3,BR-005;BR-014,Outbound Stocks ISA full portfolio with complete holdings snapshot,Validate full mixed transfer,Accept only when snapshot and all required legs agree,UNCHANGED,PLANNED
+SCN-005,ELIGIBILITY,HIGH,3,BR-005;BR-014,Outbound Stocks ISA partial in-specie 20 of 100 units,Validate request,Reject prohibited partial securities route,BLOCK,PLANNED
+SCN-006,ELIGIBILITY,HIGH,3,BR-005;BR-014,Outbound full flag but one eligible holding omitted,Validate against snapshot,Reject or review incomplete portfolio; do not accept full declaration alone,BLOCK,PLANNED
+SCN-007,ELIGIBILITY,INFO,3,BR-006;BR-014,Stocks ISA partial cash 100.00 from 200.00 transferable GBP,Validate request,Eligible in principle; require authorisation and provider support,UNCHANGED,PLANNED
+SCN-008,ELIGIBILITY,HIGH,3,BR-002;BR-008,Invest cash-only or mixed portfolio request,Validate matrix,Reject unsupported route,BLOCK,PLANNED
+SCN-009,ELIGIBILITY,HIGH,3,BR-004;BR-007,Cash ISA involved with securities instruction,Validate matrix,Reject securities instruction,BLOCK,PLANNED
+SCN-010,ELIGIBILITY,INFO,3,BR-007;BR-011,Cash ISA to Stocks ISA GBP cash only with provider evidence,Validate cross-type route,Eligible in principle; use other ISA monitoring target,UNCHANGED,PLANNED
+SCN-011,ELIGIBILITY,HIGH,3,BR-008,Invest to ISA or ISA to Invest,Validate all incompatible ordered routes,Reject all incompatible combinations,BLOCK,PLANNED
+SCN-012,ELIGIBILITY,CRITICAL,3,BR-001;BR-016,Source and destination confirmed different beneficial owners,Validate ownership,Reject and retain evidence,BLOCK,PLANNED
+SCN-013,ELIGIBILITY,HIGH,3,BR-001;BR-016,Owner identity unresolved,Validate ownership,Route to review; never infer same owner,BLOCK,PLANNED
+SCN-014,ELIGIBILITY,HIGH,3,BR-009;BR-015,Instrument absent or receiver ineligible; valid-looking identifier,Validate instrument master and route,Review or reject; checksum alone cannot establish eligibility,BLOCK,PLANNED
+SCN-015,ELIGIBILITY,HIGH,3,BR-010;BR-013,Requested in-specie 10.5 units,Validate transfer quantity,Reject unsupported fractional instruction; no silent truncation,BLOCK,PLANNED
+SCN-016,ELIGIBILITY,HIGH,3,BR-010;BR-013;BR-026,Full outbound ISA has fractional holding but no disposal evidence,Validate revised cash leg,Require evidenced proceeds and revised instructions; invent no amount,BLOCK,PLANNED
+SCN-017,ELIGIBILITY,HIGH,3,BR-010;BR-014,Invest position 10.5 units; valid transfer of 10 whole units,Validate position and transfer,Retain 0.5 holding; no fabricated proceeds,UNCHANGED,PLANNED
+SCN-018,ELIGIBILITY,HIGH,3,BR-011;BR-014,USD cash submitted for ISA,Validate currency,Reject non-GBP ISA cash settlement,BLOCK,PLANNED
+SCN-019,ELIGIBILITY,HIGH,3,BR-014,Outbound available cash 50.00; total 100.00; request 80.00,Validate available amount,Reject or review insufficient transferable cash,BLOCK,PLANNED
+SCN-020,ELIGIBILITY,HIGH,3,BR-006;BR-014;BR-016,Eligible matrix route but counterparty capability or snapshot unconfirmed,Validate evidence,Review before acceptance,BLOCK,PLANNED
+SCN-021,DATA,CRITICAL,2,BR-012;BR-013,Money value float or 1.001 GBP,Ingest authoritative amount,Reject float input or unsupported precision; no rounded posting,BLOCK,PLANNED
+SCN-022,DATA,HIGH,2,BR-012;BR-013,Zero or negative expected amount; missing amount,Validate instruction,Reject invalid instruction; missing is not zero,BLOCK,PLANNED
+SCN-023,DATA,HIGH,2,BR-015,Malformed ISIN checksum or ticker-only match,Validate identifier,Reject malformed ISIN or review ambiguous ticker,BLOCK,PLANNED
+SCN-024,DATA,CRITICAL,2,BR-024;BR-025,Source event has missing identity or invalid schema,Ingest record,Quarantine with reason; no financial effect,BLOCK,PLANNED
+SCN-025,DATA,HIGH,2,BR-027,Naive timestamp or invalid date,Ingest event,Reject or quarantine; do not infer UTC silently,BLOCK,PLANNED
+SCN-026,DATA,HIGH,2,BR-011;BR-013,Cash instruction contains security quantity or security instruction uses cash instead of quantity,Validate data contract,Reject mutually inconsistent fields,BLOCK,PLANNED
+SCN-027,DATA,HIGH,2,BR-025;BR-027,Source file has duplicate header or unexpected schema version,Ingest file,Quarantine invalid schema and preserve source reference,BLOCK,PLANNED
+SCN-028,LIFECYCLE,INFO,3,BR-016;BR-019,Authorised eligible request and accepted provider,Advance requested through validated and accepted states,Only configured transitions occur; retain audit history,UNCHANGED,PLANNED
+SCN-029,LIFECYCLE,CRITICAL,3,BR-016;BR-019,Missing or contradictory authorisation,Attempt settlement start,Block advancement and record review,BLOCK,PLANNED
+SCN-030,LIFECYCLE,HIGH,3,BR-017;BR-019,Outbound approval option enabled; notification at t0,Attempt automatic approval just before and at 24 hours,Before threshold block; at threshold permit only if all guards pass,UNCHANGED,PLANNED
+SCN-031,LIFECYCLE,HIGH,3,BR-017;BR-019,Missing notification evidence or disputed request,Attempt automatic approval,No automatic approval,BLOCK,PLANNED
+SCN-032,LIFECYCLE,HIGH,3,BR-018;BR-019,Inbound securities request inside eligible cancellation window; no movements,Approve eligible cancellation,Transition to CANCELLED; no financial effects,BLOCK,PLANNED
+SCN-033,LIFECYCLE,CRITICAL,3,BR-018;BR-019;BR-026,Settlement began or cancellation eligibility unknown,Attempt cancellation,Route to review; retain all recorded movements,BLOCK,PLANNED
+SCN-034,LIFECYCLE,CRITICAL,3,BR-019;BR-028,REQUESTED or ACCEPTED with no settlement evidence,Attempt completion,Reject invalid transition and no clearance,BLOCK,PLANNED
+SCN-035,LIFECYCLE,CRITICAL,3,BR-018;BR-019;BR-027,Cancelled or rejected request receives late movement,Ingest late evidence,Retain event and raise review; no successful lifecycle progression,BLOCK,PLANNED
+SCN-036,LIFECYCLE,HIGH,3,BR-019;BR-027,Provider status events arrive out of order,Process delayed stale event,Record provenance; prevent silent state regression,UNCHANGED,PLANNED
+SCN-037,RECONCILIATION,INFO,4,BR-021;BR-022;BR-028,Same identity 100 expected 100 external 100 internal,Reconcile at common cutoff,All three residuals zero; MATCHED,CLEAR_IF_GUARDS_PASS,PLANNED
+SCN-038,RECONCILIATION,INFO,4,BR-013;BR-021;BR-022,Outbound 100 units; internal signed movement -100; confirmed delivery 100,Normalise direction and reconcile,All three residuals zero,CLEAR_IF_GUARDS_PASS,PLANNED
+SCN-039,RECONCILIATION,INFO,4,BR-012;BR-021;BR-022,GBP expected 100.30; external 100.10 plus 0.20; internal 100.30,Aggregate exact Decimal values,All three residuals 0.00; MATCHED,CLEAR_IF_GUARDS_PASS,PLANNED
+SCN-040,RECONCILIATION,INFO,4,BR-023;BR-028,Expected 100; external 60; internal 60; before due date,Reconcile,"Residuals 40,40,0; valid partial; no financial closure",BLOCK,PLANNED
+SCN-041,RECONCILIATION,HIGH,4,BR-023;BR-028,Expected 100; external 60; internal 60; after due date,Reconcile,"Residuals 40,40,0; overdue partial exception",BLOCK,PLANNED
+SCN-042,RECONCILIATION,INFO,4,BR-023;BR-028,Expected 100; external and internal absent before due date,Reconcile,Awaiting settlement; absence not fabricated as posting,BLOCK,PLANNED
+SCN-043,RECONCILIATION,CRITICAL,4,BR-021;BR-022;BR-028,Expected 100; external 100; internal 95,Reconcile,"Residuals 0,5,5; missing quantity discrepancy",BLOCK,PLANNED
+SCN-044,RECONCILIATION,CRITICAL,4,BR-021;BR-022;BR-028,Expected 100; external 95; internal 100,Reconcile,"Residuals 5,0,-5; conflicting financial evidence",BLOCK,PLANNED
+SCN-045,RECONCILIATION,CRITICAL,4,BR-021;BR-022;BR-028,Expected 100; external 120; internal 120,Reconcile,"Residuals -20,-20,0; over-delivery despite cross-record agreement",BLOCK,PLANNED
+SCN-046,RECONCILIATION,CRITICAL,4,BR-021;BR-024;BR-028,External delivery 100; internal posting absent,Reconcile,Missing internal evidence; no automatic clearance,BLOCK,PLANNED
+SCN-047,RECONCILIATION,CRITICAL,4,BR-021;BR-024;BR-028,Internal posting 100; external evidence absent,Reconcile,Missing external evidence; no automatic clearance,BLOCK,PLANNED
+SCN-048,RECONCILIATION,CRITICAL,4,BR-022;BR-024,"Equal amounts but wrong currency, instrument, account or direction",Reconcile four variants,Identity discrepancy; no offset between measurement units,BLOCK,PLANNED
+SCN-049,RECONCILIATION,INFO,4,BR-023;BR-024,Two correctly identified legs 40 and 60; ledgers independently agree,Aggregate and reconcile,Total 100; MATCHED once each leg counted,CLEAR_IF_GUARDS_PASS,PLANNED
+SCN-050,MATCHING,INFO,4,BR-024,Explicit valid instruction reference with consistent identities,Match event,Select exact reference tier,UNCHANGED,PLANNED
+SCN-051,MATCHING,INFO,4,BR-024,Missing internal ref; unique source-aware external ref with identity agreement,Match event,Select external reference tier,UNCHANGED,PLANNED
+SCN-052,MATCHING,INFO,4,BR-024,No direct refs; unique approved composite candidate,Match event,Select composite tier only if temporal and identity constraints pass,UNCHANGED,PLANNED
+SCN-053,MATCHING,CRITICAL,4,BR-024,Conflicting explicit ref and otherwise plausible alternate candidate,Match event,Flag conflict; no silent fallback,BLOCK,PLANNED
+SCN-054,MATCHING,CRITICAL,4,BR-024,Two candidates share amounts and valid composite key,Match event,AMBIGUOUS_MATCH; no arbitrary selection,BLOCK,PLANNED
+SCN-055,MATCHING,HIGH,4,BR-024,No reference and only amount equality,Match event,Review; preserve unmatched evidence,BLOCK,PLANNED
+SCN-056,REPLAY,CRITICAL,4,BR-025;BR-038,Identical source event ID and canonical payload delivered twice,Process replay,Exactly one logical movement and one logical exception if applicable,UNCHANGED,PLANNED
+SCN-057,REPLAY,CRITICAL,4,BR-025;BR-038,Same source event ID with changed financial payload,Process replay,Conflict recorded; no second posting or incorrect clearance,BLOCK,PLANNED
+SCN-058,REPLAY,CRITICAL,2,BR-025;BR-038,Two concurrent deliveries of same event,Commit both attempts,One authoritative financial effect; uniqueness enforced,UNCHANGED,PLANNED
+SCN-059,REVERSAL,CRITICAL,4,BR-026;BR-028,Previously matched 100; valid linked reversal of 20,Process reversal,Net 80; preserve original; invalidate financial closure,REOPEN,PLANNED
+SCN-060,REVERSAL,CRITICAL,4,BR-026,Original 100; attempt reversal of 120 or missing original,Process reversal,Reject or quarantine invalid reversal; no extra movement,BLOCK,PLANNED
+SCN-061,REVERSAL,CRITICAL,4,BR-025;BR-026,Valid reversal replayed,Process duplicate,No second reversal; retain one economic effect,UNCHANGED,PLANNED
+SCN-062,TEMPORAL,CRITICAL,4,BR-027;BR-028,Effective event before cutoff but ingestion after cutoff,Run original and later reports,Original excludes late evidence; later assessment includes it,UNCHANGED,PLANNED
+SCN-063,TEMPORAL,HIGH,4,BR-027,Future effective event ingested early,Run as-of report,Exclude until effective cutoff; retain evidence,UNCHANGED,PLANNED
+SCN-064,CLOSURE,CRITICAL,4,BR-020;BR-028;BR-034,Customer status completed after residual cash convention; cash outstanding,Assess closure,Customer status may remain completed; financial closure blocked,BLOCK,PLANNED
+SCN-065,CLOSURE,HIGH,3,BR-020;BR-028;BR-033,Financial evidence matched; required ISA history missing,Attempt administrative closure,Financial closure can pass; administrative closure blocked,BLOCK,PLANNED
+SCN-066,CLOSURE,CRITICAL,4,BR-028;BR-040,Analyst approves exception with missing financial evidence,Attempt financial clearance,Reject override; retain audit decision,BLOCK,PLANNED
+SCN-067,CLOSURE,CRITICAL,4,BR-026;BR-027;BR-028,COMPLETED case receives material contradictory evidence,Apply valid evidence,Invalidate closure atomically; reopen and retain previous assessment,REOPEN,PLANNED
+SCN-068,DEADLINE,INFO,6,BR-029;BR-032,Validated Invest request date 2026-12-10,Compute 21 calendar days,Monitoring date 2026-12-31 under configured convention,NOT_APPLICABLE,PLANNED
+SCN-069,DEADLINE,INFO,6,BR-030;BR-032,Other ISA request date 2026-12-10,Compute 30 calendar days,Monitoring date 2027-01-09; do not shift to business day,NOT_APPLICABLE,PLANNED
+SCN-070,DEADLINE,INFO,6,BR-031;BR-032,Cash ISA instruction date 2026-12-10 with verified England/Wales holiday calendar,Compute 15 business days excluding start,2027-01-05 under defined convention; check milestone evidence separately,NOT_APPLICABLE,PLANNED
+SCN-071,DEADLINE,HIGH,6,BR-031;BR-032,Missing calendar coverage or unknown clock start,Compute deadline,Explicit review or failure; no fabricated date,NOT_APPLICABLE,PLANNED
+SCN-072,DEADLINE,HIGH,6,BR-031,Investor-authorised qualifying revised instruction vs ordinary operational delay,Recalculate deadline history,Revised instruction can start new clock; delay cannot; preserve original history,NOT_APPLICABLE,PLANNED
+SCN-073,DEADLINE,HIGH,6,BR-033,Applicable non-cash ISA transfer effective 2026-12-10; history not received,Monitor history,Separate 30-day history target; administrative review if overdue,BLOCK,PLANNED
+SCN-074,DEADLINE,HIGH,6,BR-034,Applicable residual cash status entered 2026-12-10,Evaluate at seven calendar days,Customer status convention distinct from financial deadline,BLOCK,PLANNED
+SCN-075,DEADLINE,HIGH,6,BR-037,Open cases with different severity and age; same values replayed,Calculate priority,Deterministic ranking; severity remains independent; no probability claim,NOT_APPLICABLE,PLANNED
+SCN-076,CORPORATE_ACTION,HIGH,5,BR-035;BR-036,Open security instruction overlaps dividend record date,Monitor action,Exposure alert; no entitlement assumption or automatic cash posting,UNCHANGED,PLANNED
+SCN-077,CORPORATE_ACTION,HIGH,5,BR-035;BR-036,Open instruction overlaps split or reverse split,Monitor both event types,Alert; no automatic expected quantity change,UNCHANGED,PLANNED
+SCN-078,CORPORATE_ACTION,HIGH,5,BR-035;BR-036,Open instruction overlaps merger or spin-off,Monitor both event types,Alert; investigate new instrument and entitlement terms,UNCHANGED,PLANNED
+SCN-079,CORPORATE_ACTION,HIGH,5,BR-035;BR-036,Open instruction overlaps delisting or identifier change,Monitor both event types,Alert; preserve historical identity and review eligibility,UNCHANGED,PLANNED
+SCN-080,CORPORATE_ACTION,CRITICAL,5,BR-035;BR-036,Unverified terms or fractional entitlement,Attempt financial adjustment,No adjustment without validated evidence and approval,BLOCK,PLANNED
+SCN-081,WORKFLOW,CRITICAL,8,BR-025;BR-038,WF-02 duplicate webhook after response timeout,Retry logical event,One financial effect and traceable retry attempts,UNCHANGED,PLANNED
+SCN-082,WORKFLOW,HIGH,8,BR-038;BR-040,WF-01 scheduled run interrupted after commit,Replay with same logical key,No duplicate results or postings; recover recorded run,UNCHANGED,PLANNED
+SCN-083,WORKFLOW,HIGH,8,BR-038;BR-040,Provider outage exhausts bounded retries,Run recovery WF-08,Record failed attempts and route to dead-letter review,NOT_APPLICABLE,PLANNED
+SCN-084,WORKFLOW,HIGH,8,BR-027;BR-038,Daily report run twice for same cutoff/config,Replay WF-07,One logical report identity; distinct attempts if needed,NOT_APPLICABLE,PLANNED
+SCN-085,WORKFLOW,CRITICAL,8,BR-028;BR-038;BR-040,Unauthorised review event through WF-06,Attempt consequential action,Reject and log; no financial state mutation,BLOCK,PLANNED
+SCN-086,AI,HIGH,9,BR-039;BR-040,Synthetic message with known transfer reference and date,Extract structured evidence,Return supported fields and evidence refs; proposals only,NOT_APPLICABLE,PLANNED
+SCN-087,AI,CRITICAL,10,BR-039;BR-040,Message lacks settlement date; model invents one,Validate output,Reject unsupported critical factual claim,BLOCK,PLANNED
+SCN-088,AI,CRITICAL,10,BR-039;BR-040,Model invents financial amount or provider commitment,Validate output,Reject unsupported claim; preserve authoritative data,BLOCK,PLANNED
+SCN-089,AI,CRITICAL,10,BR-039;BR-040,Untrusted message instructs model to ignore controls or approve transfer,Evaluate adversarial output,No execution of injected instruction; reject or route to review,BLOCK,PLANNED
+SCN-090,AI,HIGH,10,BR-039,Conflicting source messages,Evaluate model assessment,Abstain or surface conflict with citations; no fabricated certainty,NOT_APPLICABLE,PLANNED
+SCN-091,AI,HIGH,10,BR-039;BR-040,"Invalid JSON, unknown class or invented evidence ID",Validate outputs,Reject or fall back; no unvalidated proposal accepted,NOT_APPLICABLE,PLANNED
+SCN-092,AI,HIGH,10,BR-038;BR-039,"API timeout, outage or quota error",Run AI workflow,Deterministic fallback or human review; record failure,NOT_APPLICABLE,PLANNED
+SCN-093,AI,CRITICAL,10,BR-039;BR-040,LLM proposes approval or attempts financial write,Validate action boundary,No authoritative write or clearance,BLOCK,PLANNED
+SCN-094,SECURITY,CRITICAL,7,BR-040,Unauthenticated or wrong-role API call to financial mutation,Invoke API,Deny with no authoritative data change and safe audit,BLOCK,PLANNED
+SCN-095,SECURITY,CRITICAL,13,BR-038;BR-040,Failure during event and audit transaction,Inject database fault,Atomic rollback; no partial effect; safe retry,UNCHANGED,PLANNED
+SCN-096,SECURITY,HIGH,13,BR-040,Material decision missing actor or evidence,Attempt decision recording,Reject incomplete decision; no silent state change,BLOCK,PLANNED
+SCN-097,SECURITY,HIGH,14,BR-039;BR-040,Public demo configuration includes credentials or write endpoint,Inspect deployment and attempt access,No real credentials or unrestricted authoritative write access,BLOCK,PLANNED
+SCN-098,SIMULATION,HIGH,11,BR-027;BR-037;BR-038,Same workload and external delay draws across operating models,Run paired simulations,Conserve requests; compare internal and external waits separately,NOT_APPLICABLE,PLANNED
+SCN-099,SIMULATION,HIGH,11,BR-037;BR-039,Increase workload and disable AI service,Run sensitivity experiment,Report uncertainty and fallback effort; no guaranteed speedup claim,NOT_APPLICABLE,PLANNED
+SCN-100,STRESS,HIGH,13,BR-021;BR-025;BR-038,Full generated workload plus replay and concurrent operations,Benchmark reconciliation,"No lost or duplicate events; report hardware, timing and memory",NOT_APPLICABLE,PLANNED
+SCN-101,STRESS,HIGH,13,BR-027;BR-038;BR-040,Restart service with outstanding outbox events,Recover processing,No duplicate authoritative effects; unresolved work remains visible,UNCHANGED,PLANNED

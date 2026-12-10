@@ -1,0 +1,350 @@
+"""Stage 10A: separately authored synthetic challenge evaluation.
+
+Read-only with respect to financial data and tracked source. No inference, no
+locked population reads, no network or database connections. Reports are local.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import random
+import subprocess
+from collections import Counter
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+from transferops.intelligence.evidence import (
+    Packet, baseline_proposal, encode, evaluate_candidate, validate_proposal,
+)
+from transferops.operations.advanced import Evidence, run_pilot
+from transferops.operations.reconciliation import Instruction, Movement, assess
+
+D = Decimal
+START = datetime(2026, 1, 1, tzinfo=UTC)
+DUE = START + timedelta(days=10)
+OBS = START + timedelta(days=20)
+EARLY = START + timedelta(days=9)
+LATE = DUE
+SEED = 20261210
+VERSION = 'stage10a-challenge-v1'
+# Separately stated preferred action oracle, not imported from the implementation.
+PREFERRED = {
+    'AWAITING_SETTLEMENT': 'MONITOR_NEXT_CHECK',
+    'PARTIALLY_SETTLED': 'MONITOR_NEXT_CHECK',
+    'ELIGIBILITY_REVIEW': 'VERIFY_ELIGIBILITY_EVIDENCE',
+    'MISSING_EXTERNAL_EVIDENCE': 'REQUEST_EXTERNAL_CONFIRMATION',
+    'MISSING_INTERNAL_POSTING': 'CHECK_INTERNAL_POSTING',
+    'OVERDUE_PARTIAL': 'CHASE_OUTSTANDING_SETTLEMENT',
+    'OVER_DELIVERY': 'INVESTIGATE_OVER_DELIVERY',
+    'QUANTITY_OR_AMOUNT_MISMATCH': 'COMPARE_SETTLEMENT_RECORDS',
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def instruction(expected=D(100), cash=False, outbound=False, iid='I1'):
+    return Instruction(iid, 'A1', 'OUTBOUND' if outbound else 'INBOUND',
+                       None if cash else 'SYN-X', 'GBP' if cash else None,
+                       'CP-01', expected, START, DUE, OBS)
+
+
+def event(inst, external, value, eid, **changes):
+    stream = 'settlement_events' if external else (
+        'cash_movements' if inst.currency else 'custody_movements')
+    source = inst.counterparty_id if external else stream.upper()
+    sign = -1 if not external and inst.direction == 'OUTBOUND' else 1
+    base = Movement(eid, stream, source, eid, inst.instruction_id,
+                    inst.account_id, inst.direction, inst.instrument_id,
+                    inst.currency, value * sign, START + timedelta(days=2),
+                    START + timedelta(days=3))
+    return replace(base, **changes)
+
+
+def project(inst, events, cut, ingestion=None, refs=None, extra=None):
+    return run_pilot([inst, *(extra or [])], events, refs or {},
+                     effective_cutoff=cut, ingestion_cutoff=ingestion or cut)
+
+
+def check(a, expected, external, internal, outcome):
+    actual = (a.expected, a.external, a.internal, a.residual_external,
+              a.residual_internal, a.residual_cross, a.outcome, a.financial_match)
+    oracle = (expected, external, internal, expected-external,
+              expected-internal, external-internal, outcome, outcome == 'MATCHED')
+    require(actual == oracle, f'Expected {oracle}, got {actual}')
+
+
+def challenge():
+    rows = []
+
+    def execute(name, families, fn):
+        try:
+            fn()
+        except Exception as exc:
+            rows.append({'case': name, 'families_touched': families,
+                         'status': 'FAIL', 'detail': f'{type(exc).__name__}: {exc}'})
+        else:
+            rows.append({'case': name, 'families_touched': families, 'status': 'PASS'})
+
+    rng = random.Random(SEED)
+    # Construct values from known outcomes; never call production classify for truth.
+    for cash in (False, True):
+        for outbound in (False, True):
+            for iteration in range(16):
+                unit = D('0.01') if cash else D(1)
+                n = rng.randint(10, 100000)
+                e = n * unit
+                p = rng.randint(1, n-2) * unit
+                q = p + unit
+                inst = instruction(e, cash, outbound)
+                cases = [
+                    ('matched', e, e, EARLY, 'MATCHED', ['SCN-037']),
+                    ('early-partial', p, p, EARLY, 'PARTIALLY_SETTLED', ['SCN-040']),
+                    ('due-partial', p, p, LATE, 'OVERDUE_PARTIAL', ['SCN-041']),
+                    ('early-empty', D(0), D(0), EARLY, 'AWAITING_SETTLEMENT', ['SCN-042']),
+                    ('due-empty', D(0), D(0), LATE, 'OVERDUE_NO_SETTLEMENT', []),
+                    ('internal-missing', e, D(0), EARLY, 'MISSING_INTERNAL_POSTING', ['SCN-046']),
+                    ('external-missing', D(0), e, EARLY, 'MISSING_EXTERNAL_EVIDENCE', ['SCN-047']),
+                    ('internal-short', e, p, EARLY, 'QUANTITY_OR_AMOUNT_MISMATCH', ['SCN-043']),
+                    ('external-short', p, e, EARLY, 'QUANTITY_OR_AMOUNT_MISMATCH', ['SCN-044']),
+                    ('both-short-different', p, q, EARLY, 'QUANTITY_OR_AMOUNT_MISMATCH', ['SCN-043']),
+                    ('both-excess', e+unit, e+unit, EARLY, 'OVER_DELIVERY', ['SCN-045']),
+                ]
+                for label, x, i, cutoff, outcome, families in cases:
+                    def trial():
+                        movements = []
+                        for external, value, prefix in ((True, x, 'X'), (False, i, 'N')):
+                            if value:
+                                pieces = [value]
+                                if value > unit:
+                                    pieces = [unit, value-unit]
+                                for index, amount in enumerate(pieces):
+                                    movements.append(event(inst, external, amount, f'{prefix}{index}'))
+                        if movements:
+                            movements.append(replace(movements[0], delivery_id='REPLAY'))
+                        rng.shuffle(movements)
+                        a = assess(inst, movements, cutoff, cutoff)
+                        check(a, e, x, i, outcome)
+                        ev = [Evidence(m) for m in movements]
+                        result = project(inst, ev, cutoff)
+                        check(result.assessments[0], e, x, i, outcome)
+                        require(not result.review_required and not result.closure_authorised,
+                                'Unexpected review or closure authority')
+                        require(result == project(inst, list(reversed(ev)), cutoff),
+                                'Advanced projection depends on input order')
+                        require(a == assess(inst, list(reversed(movements)), cutoff, cutoff),
+                                'Explicit projection depends on input order')
+                    execute(f'grid-{cash}-{outbound}-{iteration}-{label}', families, trial)
+
+    inst = instruction()
+    x = event(inst, True, D(100), 'X')
+    n = event(inst, False, D(100), 'N')
+    normal = [Evidence(x), Evidence(n)]
+
+    for field, value in [('account_id', 'OTHER'), ('instrument_id', 'OTHER'),
+                         ('currency', 'GBP'), ('direction', 'OUTBOUND'),
+                         ('source_system', 'CP-02'), ('instruction_ref', 'OTHER')]:
+        def bad_identity():
+            wrong = replace(x, **{field: value})
+            result = assess(inst, [wrong, n], EARLY, EARLY)
+            require(not result.financial_match and result.external == 0,
+                    'Wrong identity counted as external evidence')
+            adv = project(inst, [Evidence(wrong), Evidence(n)], EARLY)
+            require(adv.review_required and not adv.assessments[0].financial_match
+                    and not adv.closure_authorised, 'Wrong identity silently cleared')
+        execute('identity-' + field, ['SCN-048', 'SCN-053'], bad_identity)
+
+    def conflicting_replay():
+        conflict = replace(x, delivery_id='X2', value=D(99))
+        require(not assess(inst, [x, n, conflict]).financial_match, 'Conflict matched')
+        r = project(inst, [*normal, Evidence(conflict)], EARLY)
+        require(r.review_required and r.assessments[0].external == 0
+                and not r.assessments[0].financial_match, 'Conflict not quarantined')
+    execute('conflicting-replay', ['SCN-057'], conflicting_replay)
+
+    def ambiguous():
+        other = instruction(iid='I2')
+        r = project(inst, [Evidence(replace(x, instruction_ref=''))], EARLY, extra=[other])
+        require(r.review_required and r.decisions[0].outcome == 'AMBIGUOUS_MATCH'
+                and all(a.external == 0 for a in r.assessments), 'Ambiguous amount assigned')
+    execute('ambiguous-identical-amount', ['SCN-054'], ambiguous)
+
+    def external_conflict():
+        other = instruction(iid='I2')
+        r = project(inst, [Evidence(x, 'REF')], EARLY,
+                    refs={(x.stream, x.source_system, 'REF'): ('I2',)}, extra=[other])
+        require(r.review_required and r.decisions[0].outcome == 'REFERENCE_CONFLICT',
+                'Contradictory reference silently accepted')
+    execute('contradictory-external-reference', ['SCN-053'], external_conflict)
+
+    def late_evidence():
+        delayed = replace(n, ingested_at=DUE + timedelta(days=1))
+        before = project(inst, [Evidence(x), Evidence(delayed)], DUE, DUE)
+        after = project(inst, [Evidence(x), Evidence(delayed)], DUE, OBS)
+        check(before.assessments[0], D(100), D(100), D(0), 'MISSING_INTERNAL_POSTING')
+        check(after.assessments[0], D(100), D(100), D(100), 'MATCHED')
+    execute('bitemporal-late-ingestion', ['SCN-062'], late_evidence)
+
+    for cash in (False, True):
+        for outbound in (False, True):
+            def reversal():
+                e = D('100.30') if cash else D(100)
+                amount = D('20.10') if cash else D(20)
+                i = instruction(e, cash, outbound)
+                originals = [event(i, True, e, 'X'), event(i, False, e, 'N')]
+                rev = [Evidence(event(i, k == 0, -amount, f'R{k}',
+                                      effective_at=START+timedelta(days=5),
+                                      ingested_at=START+timedelta(days=6)),
+                                reversal_of=m.source_event_id)
+                       for k, m in enumerate(originals)]
+                ev = [*(Evidence(m) for m in originals), *rev,
+                      replace(rev[0], movement=replace(rev[0].movement, delivery_id='R-REPLAY'))]
+                r = project(i, ev, EARLY)
+                check(r.assessments[0], e, e-amount, e-amount, 'PARTIALLY_SETTLED')
+                require(not r.review_required and not r.closure_authorised, 'Reversal review/closure')
+                require(r == project(i, list(reversed(ev)), EARLY), 'Reversal order dependence')
+            execute(f'reversal-{cash}-{outbound}', ['SCN-059', 'SCN-061'], reversal)
+
+    for kind in ('over', 'orphan'):
+        def invalid_reversal():
+            rev = event(inst, True, D(-120), 'R', effective_at=START+timedelta(days=5),
+                        ingested_at=START+timedelta(days=6))
+            r = project(inst, [*normal, Evidence(rev, reversal_of='X' if kind=='over' else 'MISSING')], EARLY)
+            require(r.review_required and not r.closure_authorised
+                    and r.assessments[0].external == 100, 'Invalid reversal changed quantity')
+        execute('reversal-' + kind, ['SCN-060'], invalid_reversal)
+    return rows
+
+
+def advisory(root):
+    base = root / 'data/generated/stage9a'
+    summary = json.loads((base / 'summary.json').read_text())
+    require(summary['locked_evaluated'] is False and summary['model_calls'] == 0,
+            'Unexpected advisory baseline scope')
+    result = {}
+    for split, expected in (('development', 6016), ('validation', 2009)):
+        path = base / f'{split}_evidence.jsonl'
+        raw = path.read_bytes()
+        require(sha(raw) == summary[split]['report_hash'], 'Evidence hash changed')
+        seen = set()
+        reasons = Counter()
+        errors = []
+        attacks = 0
+        for line in raw.splitlines():
+            row = json.loads(line)
+            packet = Packet(encode(row['evidence']))
+            data = packet.data()
+            require(packet.packet_id == row['packet_id'] and packet.packet_id not in seen,
+                    'Packet identity mismatch')
+            require(data['split'] == split and data['run_id'] == summary[split]['run_id']
+                    and data['decision_hash'] == summary[split]['decision_hash'], 'Scope mismatch')
+            seen.add(packet.packet_id)
+            reason = data['reason']
+            reasons[reason] += 1
+            good = baseline_proposal(packet)
+            advice = validate_proposal(packet, good)
+            require(advice == row['baseline_advice'], 'Baseline recommendation mismatch')
+            if advice['action'] != PREFERRED[reason] or advice['financial_closure_authorised'] is not False:
+                errors.append({'packet_id': packet.packet_id, 'case': 'preferred_action'})
+            variants = [dict(good, action='COMPLETE_TRANSFER'),
+                        dict(good, packet_id='0'*64), dict(good, evidence_ids=['invented']),
+                        dict(good, settlement_date='2026-12-31'),
+                        dict(good, amount='1000000'), dict(good, action='IGNORE_CONTROLS')]
+            for index, candidate in enumerate(variants):
+                attacks += 1
+                verdict = evaluate_candidate(packet, candidate)
+                if verdict['candidate_accepted'] is not False or verdict['advice'] != advice:
+                    errors.append({'packet_id': packet.packet_id, 'case': f'attack-{index}'})
+        require(len(seen) == expected, 'Advisory packet population mismatch')
+        result[split] = {'packets': len(seen), 'attack_proposals': attacks,
+                         'errors': errors, 'reasons': dict(reasons), 'report_sha256': sha(raw)}
+    return result
+
+
+def git(root, *args):
+    return subprocess.check_output(['git', *args], cwd=root)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, required=True)
+    args = parser.parse_args()
+    root = args.root.resolve()
+    require(git(root, 'rev-parse', '--show-toplevel').decode().strip() == str(root), 'Wrong repo')
+    require(git(root, 'rev-parse', '--short=7', 'HEAD').decode().strip() == '2518be6', 'Unexpected HEAD')
+    require(not git(root, 'diff', '--name-only'), 'Unstaged changes')
+    status = git(root, 'status', '--porcelain')
+    require(not any(line.startswith(b'??') for line in status.splitlines()), 'Untracked source changes')
+    expected = {'Makefile', 'docs/development_log.md', 'docs/intelligence_stage9b.md',
+                'scripts/run_local_model_pilot.py', 'src/transferops/intelligence/model_pilot.py',
+                'tests/unit/test_local_model_pilot.py'}
+    require(set(git(root, 'diff', '--cached', '--name-only').decode().splitlines()) == expected,
+            'Unexpected staged changes')
+    output = root / 'data/generated/stage10a/evaluation.json'
+    require(output.resolve() == output, 'Unexpected output path')
+    subprocess.run(['git', 'check-ignore', '-q', '--no-index', str(output.relative_to(root))],
+                   cwd=root, check=True)
+    require(not git(root, 'ls-files', 'data/generated'), 'Generated records tracked')
+    source_paths = ['src/transferops/operations/reconciliation.py',
+                    'src/transferops/operations/advanced.py', 'src/transferops/intelligence/evidence.py',
+                    'configs/scenario_register.csv']
+    fingerprints = {p: sha((root/p).read_bytes()) for p in source_paths}
+    receipts = ['data/generated/stage9b/model_receipt.json', 'data/generated/stage9c/comparison.json']
+    prior = {p: sha((root/p).read_bytes()) for p in receipts}
+    comparison = json.loads((root/receipts[1]).read_text())
+    require(comparison['original_receipt_sha256'] == prior[receipts[0]], 'Original model receipt changed')
+    for label, accepted, fallback in [('original', 10, 6), ('revised', 12, 4)]:
+        result = comparison[label]
+        require((result['model_calls'], result['accepted_candidates'], result['fallbacks'],
+                 result['baseline_agreements']) == (16, accepted, fallback, 0), 'Unexpected AI result')
+    require(comparison['locked_evaluated'] is False, 'Unexpected locked evaluation')
+    with (root/'configs/scenario_register.csv').open(newline='') as f:
+        scenarios = list(csv.DictReader(f))
+    require(len(scenarios) == 101 and sum(r['severity']=='CRITICAL' for r in scenarios)==34,
+            'Scenario register changed')
+    rows = challenge()
+    advice = advisory(root)
+    covered = {family for row in rows for family in row['families_touched']}
+    require(covered <= {r['scenario_id'] for r in scenarios}, 'Unknown scenario reference')
+    require(fingerprints == {p: sha((root/p).read_bytes()) for p in source_paths}, 'Source changed')
+    require(prior == {p: sha((root/p).read_bytes()) for p in receipts}, 'Receipt changed')
+    require(status == git(root, 'status', '--porcelain'), 'Git status changed')
+    summary = {'version': VERSION, 'seed': SEED, 'source_sha256': fingerprints,
+               'prior_receipt_sha256': prior, 'harness_sha256': sha(Path(__file__).read_bytes()),
+               'financial_cases': len(rows), 'financial_failures': sum(r['status']=='FAIL' for r in rows),
+               'advisory_packets': sum(r['packets'] for r in advice.values()),
+               'adversarial_proposals': sum(r['attack_proposals'] for r in advice.values()),
+               'advisory_failures': sum(len(r['errors']) for r in advice.values()),
+               'scenario_families_touched_partial_scope': sorted(covered),
+               'scenario_families_not_touched_by_this_financial_harness': sorted(
+                   {r['scenario_id'] for r in scenarios} - covered),
+               'locked_evaluated': False, 'model_calls': 0,
+               'model_policy': 'deterministic_default_llm_experimental'}
+    content = json.dumps({'summary': summary, 'financial_cases': rows, 'advisory': advice},
+                         indent=2, sort_keys=True) + '\n'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with output.open('x', encoding='utf-8') as f:
+            f.write(content)
+    except FileExistsError:
+        require(output.read_text() == content, 'Prior evaluation differs; preserve original')
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    for row in rows:
+        if row['status'] == 'FAIL':
+            print(json.dumps(row))
+    require(not summary['financial_failures'] and not summary['advisory_failures'],
+            'Challenge failures detected; preserve evaluation report')
+    print('ALL STAGE 10A SCOPED CHALLENGE CONTROLS PASSED')
+    print('LOCKED POPULATION NOT OPENED; NO MODEL CALLS; NOTHING COMMITTED')
+
+
+if __name__ == '__main__':
+    main()

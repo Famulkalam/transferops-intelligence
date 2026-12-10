@@ -1,0 +1,20 @@
+name: transferops-intelligence
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: transferops
+      POSTGRES_USER: transferops
+      POSTGRES_PASSWORD: ${TRANSFEROPS_STAGE2_PASSWORD:?Set a local password}
+    ports:
+      - "127.0.0.1:${TRANSFEROPS_STAGE2_PORT:-55432}:5432"
+    volumes:
+      - transferops_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transferops -d transferops"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: "no"
+volumes:
+  transferops_pgdata:

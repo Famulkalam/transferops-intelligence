@@ -1,0 +1,228 @@
+"""Local same-origin console for the accepted Stage 12A snapshot and Stage 7 API.
+Synthetic use only. No new dependencies. Run --self-test before --serve.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import runpy
+import secrets
+from pathlib import Path
+from typing import Any
+
+from fastapi import Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.testclient import TestClient
+import uvicorn
+
+
+def require(ok: bool, message: str) -> None:
+    if not ok:
+        raise RuntimeError(message)
+
+
+def sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def replace_once(page: str, old: str, new: str) -> str:
+    require(page.count(old) == 1, f"Unexpected dashboard template: {old[:70]}")
+    return page.replace(old, new, 1)
+
+
+JS = r'''<script>
+'use strict';
+const liveOrigin=location.origin;
+const writeEnabled=__WRITE_ENABLED__;
+async function api(path,body){
+ const options={credentials:'same-origin',cache:'no-store',headers:{'X-TransferOps-Console':'1'}};
+ if(body!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body)}
+ const res=await fetch(path,options);
+ if(!res.ok)throw Error('API HTTP '+res.status+' — '+(await res.json()).detail);
+ return await res.json();
+}
+function decimalText(v){let s=String(v);if(!/^-?\d+(\.\d+)?$/.test(s))throw Error('Invalid decimal');if(s.includes('.'))s=s.replace(/0+$/,'').replace(/\.$/,'');return s==='-0'?'0':s}
+function matches(x,d){
+ if(d.run_id!==x.run||d.transfer.transfer_id!==x.transfer||d.transfer.closure_authorised!==false||!d.investigations.some(r=>r.item_id===x.item))throw Error('Live identity or closure mismatch');
+ const i=x.facts.instruction;if(i){const l=d.instructions.find(r=>r.instruction_id===i.instruction_id);if(!l||l.outcome!==x.reason)throw Error('Instruction identity/outcome mismatch');for(const k of ['expected','external','internal','residual_external','residual_internal','residual_cross'])if(decimalText(l[k])!==decimalText(i.amounts[k]))throw Error('Live amount mismatch: '+k)}
+}
+let currentRequest=0;
+const originalDetail=detail;
+detail=function(x){originalDetail(x);const p=$('detail');const panel=el('div',undefined,'note');panel.append(el('h3','Live operational evidence'),el('p','Checking API and database…','muted'));p.prepend(panel);const epoch=++currentRequest;
+ async function refresh(){
+  panel.replaceChildren(el('h3','Live operational evidence'),el('p','Checking API and database…','muted'));
+  try{
+   const d=await api('/v1/'+x.split+'/transfers/'+encodeURIComponent(x.transfer));matches(x,d);
+   if(epoch!==currentRequest||!panel.isConnected)return;
+   panel.replaceChildren(el('h3','Live operational evidence'),el('p','Verified against current API assessment. Financial closure remains blocked.'));
+   const hist=d.reviews.filter(r=>r.item_id===x.item);panel.append(el('p','Review records for this item: '+hist.length,'muted'));
+   if(hist.length){const t=el('table');for(const r of hist)row(t,[String(r.sequence),r.action,r.actor,r.note,String(r.recorded_at)]);panel.append(t)}
+   const deadline=d.deadline;panel.append(el('p','Deadline record: '+(deadline?String(deadline.status||deadline.clock_status||'see evidence'):'not available'),'muted'));
+   panel.append(el('p','Corporate-action alert candidates for transfer: '+d.corporate_action_alerts.length,'muted'));
+   if(!writeEnabled||x.split!=='validation'){panel.append(el('p','Read-only mode for this item. Review writes require explicit validation-only demo mode.','muted'));return}
+   const actions=hist.length===0?['ACKNOWLEDGE','ESCALATE']:hist.length===1&&hist[0].action==='ACKNOWLEDGE'?['ESCALATE']:[];
+   if(!actions.length){panel.append(el('p','No further review actions permitted.','muted'));return}
+   const label=el('label','Synthetic analyst note (required)');const note=el('textarea');note.maxLength=1000;note.rows=2;note.style.width='100%';note.placeholder='Explain the review action';label.append(note);panel.append(label);
+   let pending=null;
+   const status=el('p','','muted');const buttons=[];
+   for(const action of actions){const b=el('button',action==='ACKNOWLEDGE'?'Acknowledge':'Escalate');buttons.push(b);b.onclick=async()=>{
+    if(pending&&pending.action!==action)return;
+    if(!pending){const text=note.value.trim();if(!text){status.textContent='A note is required.';return}if(!confirm('Record '+action+' for synthetic validation item '+x.item+'? This does not resolve the financial discrepancy.'))return;pending={run_id:x.run,command_id:crypto.randomUUID(),action,note:text};note.disabled=true}
+    for(const b of buttons)b.disabled=true;status.textContent='Submitting…';
+    try{const r=await api('/v1/validation/investigations/'+encodeURIComponent(x.item)+'/reviews',pending);if(r.financial_closure_authorised!==false||r.item_id!==x.item||r.run_id!==x.run||r.action!==action)throw Error('Unexpected review receipt');pending=null;await refresh()}
+    catch(e){status.textContent=String(e)+'; refresh evidence or retry the same command.';b.disabled=false}
+   };panel.append(b)}panel.append(status);
+  }catch(e){if(panel.isConnected){panel.replaceChildren(el('h3','Live evidence unavailable'),el('p',String(e),'muted'));const retry=el('button','Retry read');retry.onclick=refresh;panel.append(retry)}}
+ }
+ refresh();
+};
+const originalRender=renderQueue;
+renderQueue=function(){originalRender();if(!$('queue').hidden&&selected===null){const b=$('queueRows').querySelector('button');if(b)b.click()}};
+const originalTab=tab;
+tab=function(id){originalTab(id);if(id==='queue')renderQueue()};
+// Existing handlers resolve the function binding when called.
+(async()=>{try{let d=await api('/v1/development/overview'),v=await api('/v1/validation/overview');
+ const bySplit=s=>D.packets.filter(x=>x.split===s);for(const [s,o] of [['development',d],['validation',v]]){const p=bySplit(s);if(o.investigation_items!==p.length||p.some(x=>x.run!==o.run_id||x.decision!==o.decision_hash))throw Error('Live overview mismatch')}
+ $('live-status').textContent='API connected · frozen financial assessment · live review history'+(writeEnabled?' · validation review writes enabled':' · read-only mode');
+ const overview=$('overviewCards');overview.prepend(card('Transfers assessed',num(d.transfers+v.transfers),'Both verified populations'));overview.append(card('High-priority items',num(D.severity.HIGH),'Overdue partial settlement'),card('Alert candidates',num(d.corporate_action_alerts+v.corporate_action_alerts),'Not confirmed entitlements'));
+}catch(e){$('live-status').textContent='Live API unavailable: '+String(e)}})();
+</script>'''
+
+
+def enhance(page: str, writes: bool) -> str:
+    page = replace_once(page, "default-src 'none'; script-src", "default-src 'none'; connect-src 'self'; script-src")
+    page = replace_once(page, '</header><main>', '</header><main><div id="live-status" class="note" role="status">Connecting to local API…</div>')
+    page = replace_once(page, 'Historical snapshot only. Live review history, new settlements and financial closure are not available in this offline console.', 'Financial assessments are frozen. Live review history is fetched from PostgreSQL through FastAPI. New settlement intake and financial closure are not available here.')
+    page = replace_once(page, 'Read-only evidence explorer · exact decimal strings preserved · no financial or review actions', 'Frozen evidence with live API verification · exact decimals · synthetic review actions only when enabled')
+    page = replace_once(page, 'Financial closure blocked. Read-only snapshot.', 'Financial closure blocked. Frozen financial evidence.')
+    page = replace_once(page, 'Read-only local snapshot · No affiliation', 'Local API console · No affiliation')
+    page = replace_once(page, '</script></body></html>', '</script>'+JS.replace('__WRITE_ENABLED__','true' if writes else 'false')+'</body></html>')
+    return page
+
+
+def console(service: Any, page: str, port: int, writes: bool):
+    from transferops.api.app import create_app
+    token = secrets.token_hex(32)
+    session = secrets.token_hex(32)
+    app = create_app(service, token)
+    host = f'127.0.0.1:{port}'
+    origin = f'http://{host}'
+
+    @app.middleware('http')
+    async def boundary(request: Request, call_next):
+        if request.headers.get('host') != host:
+            return JSONResponse({'detail':'Invalid loopback host'},status_code=403)
+        if request.headers.get('origin') not in (None, origin):
+            return JSONResponse({'detail':'Cross-origin request rejected'},status_code=403)
+        path = request.url.path
+        if path.startswith('/v1/'):
+            if (not secrets.compare_digest(request.cookies.get('transferops_console',''),session)
+                    or request.headers.get('x-transferops-console') != '1'):
+                return JSONResponse({'detail':'Local console session required'},status_code=401)
+            if request.method != 'GET':
+                if not (writes and request.method == 'POST' and path.startswith('/v1/validation/investigations/') and path.endswith('/reviews') and request.headers.get('origin') == origin):
+                    return JSONResponse({'detail':'Write disabled or outside validation review scope'},status_code=403)
+            # Only the local console boundary can supply the underlying API credential.
+            request.scope['headers'] = [(k,v) for k,v in request.scope['headers'] if k.lower()!=b'x-transferops-token']+[(b'x-transferops-token',token.encode())]
+            # Starlette may already have cached headers on Request; downstream receives scope.
+        result = await call_next(request)
+        result.headers['Cache-Control']='no-store'
+        result.headers['X-Content-Type-Options']='nosniff'
+        result.headers['X-Frame-Options']='DENY'
+        result.headers['Referrer-Policy']='no-referrer'
+        return result
+
+    @app.get('/')
+    def index():
+        result=HTMLResponse(page)
+        result.set_cookie('transferops_console',session,httponly=True,samesite='strict',path='/')
+        return result
+    return app
+
+
+def self_test():
+    from transferops.api.service import Scope
+    class Fake:
+        count=0
+        def scope(self, split):
+            if split not in ('development','validation'):raise KeyError(split)
+            return Scope('a'*64,'b'*64,{'ranked_investigations':[],'corporate_action_alerts':[]},{'investigation_items':0})
+        def detail(self, split, transfer_id):return {'transfer':{'transfer_id':transfer_id}}
+        def review(self,*args):self.count+=1;return True
+    host='http://127.0.0.1:8766'
+    headers={'X-TransferOps-Console':'1'}
+    body={'run_id':'a'*64,'command_id':'synthetic-test','action':'ACKNOWLEDGE','note':'test'}
+    for writes in (False,True):
+        fake=Fake();app=console(fake,'<h1>Test</h1>',8766,writes)
+        with TestClient(app,base_url=host) as c:
+            assert c.get('/v1/validation/overview',headers=headers).status_code==401
+            assert c.get('/',headers={'host':'evil.example'}).status_code==403
+            assert c.get('/').status_code==200
+            assert c.get('/v1/validation/overview').status_code==401
+            assert c.get('/v1/validation/overview',headers=headers).status_code==200
+            assert c.get('/v1/locked/overview',headers=headers).status_code==404
+            url='/v1/validation/investigations/item/reviews'
+            assert c.post(url,json=body,headers=headers).status_code==403
+            assert c.post(url,json=body,headers={**headers,'Origin':'https://evil.example'}).status_code==403
+            assert c.post(url.replace('validation','development'),json=body,headers={**headers,'Origin':host}).status_code==403
+            r=c.post(url,json=body,headers={**headers,'Origin':host})
+            assert r.status_code==(200 if writes else 403),r.text
+            assert fake.count==int(writes)
+    print('[PASS] Console session, host/origin, API authentication, locked scope and write-mode gates')
+
+
+def load(root: Path, dashboard_script: Path, simulation_script: Path):
+    base=root/'data/generated/stage12a'
+    receipt=json.loads((base/'receipt.json').read_bytes())
+    require(receipt['version']=='stage12a-offline-dashboard-v1','Unexpected dashboard receipt')
+    require(receipt['generator_sha256']==sha(dashboard_script.read_bytes()),'Dashboard generator changed')
+    raw=(base/'dashboard.html').read_bytes()
+    require(sha(raw)==receipt['dashboard_sha256'],'Dashboard bytes changed')
+    generator=runpy.run_path(str(dashboard_script))
+    data,_,_=generator['collect'](root,simulation_script)
+    require(generator['render'](data)==raw and data['provenance']==receipt['provenance'],'Dashboard replay differs')
+    return raw.decode(),data
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--self-test',action='store_true');p.add_argument('--root',type=Path)
+    p.add_argument('--dashboard-script',type=Path);p.add_argument('--simulation-script',type=Path)
+    p.add_argument('--serve',action='store_true');p.add_argument('--allow-reviews',action='store_true')
+    p.add_argument('--port',type=int,default=8766);a=p.parse_args()
+    if a.self_test:self_test();return
+    require(a.root and a.dashboard_script and a.simulation_script,'Supply repository and both accepted scripts')
+    require(1024<=a.port<=65535,'Invalid port')
+    root=a.root.resolve();page,data=load(root,a.dashboard_script.resolve(),a.simulation_script.resolve())
+    from transferops.api.service import Operations, load_scopes
+    from transferops.database.settings import make_engine
+    engine=make_engine(root)
+    try:
+        service=Operations(engine,load_scopes(root,engine),root)
+        app=console(service,enhance(page,a.allow_reviews),a.port,a.allow_reviews)
+        with TestClient(app,base_url=f'http://127.0.0.1:{a.port}') as c:
+            require(c.get('/').status_code==200,'Page unavailable')
+            h={'X-TransferOps-Console':'1'}
+            for split,n in [('development',6016),('validation',2009)]:
+                r=c.get(f'/v1/{split}/overview',headers=h);require(r.status_code==200,'Overview unavailable');o=r.json()
+                packets=[x for x in data['packets'] if x['split']==split]
+                require(o['investigation_items']==len(packets)==n,'Count mismatch')
+                require(all(x['run']==o['run_id'] and x['decision']==o['decision_hash'] for x in packets),'Identity mismatch')
+                x=packets[0];r=c.get(f'/v1/{split}/transfers/{x["transfer"]}',headers=h);require(r.status_code==200,'Detail unavailable');d=r.json()
+                require(d['run_id']==x['run'] and d['transfer']['transfer_id']==x['transfer'] and d['transfer']['closure_authorised'] is False,'Live detail mismatch')
+                require(any(i['item_id']==x['item'] for i in d['investigations']),'Live investigation missing')
+                from decimal import Decimal
+                i=x['facts']['instruction']
+                if i:
+                    leg=next(l for l in d['instructions'] if l['instruction_id']==i['instruction_id'])
+                    require(all(Decimal(str(leg[k]))==Decimal(i['amounts'][k]) for k in ('expected','external','internal','residual_external','residual_internal','residual_cross')),'Live amount mismatch')
+                print(f'[PASS] {split}: {n} packet identities and live sample financial evidence')
+            require(c.get('/v1/locked/overview',headers=h).status_code==404,'Locked scope exposed')
+        print('ALL STAGE 12B LIVE CONSOLE STARTUP CONTROLS PASSED',flush=True)
+        if a.serve:
+            print(f'Open http://127.0.0.1:{a.port}/  |  '+('VALIDATION REVIEW DEMO' if a.allow_reviews else 'READ ONLY'),flush=True)
+            uvicorn.run(app,host='127.0.0.1',port=a.port,access_log=False)
+    finally:engine.dispose()
+
+if __name__=='__main__':main()

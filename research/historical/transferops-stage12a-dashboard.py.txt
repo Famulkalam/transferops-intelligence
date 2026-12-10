@@ -1,0 +1,205 @@
+"""Stage 12A: read-only offline analyst dashboard from accepted local reports.
+No network, database writes, model calls, financial authority or locked data.
+"""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+import runpy
+import statistics
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(obj):
+    return (json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
+
+
+def close(a, b):
+    return math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-8)
+
+
+def validate_simulation(report, raw):
+    require(report['version'] == 'stage11a-queue-pilot-v1', 'Unexpected simulation version')
+    require(report['locked_evaluated'] is False and report['model_calls'] == 0
+            and report['financial_writes'] == 0, 'Unexpected simulation authority')
+    require(sha(raw) == report['replications_sha256'], 'Replication report hash mismatch')
+    a = report['assumptions']
+    require((a['analysts'], a['days'], a['business_minutes_per_day']) == (4, 30, 420),
+            'Unexpected simulation capacity')
+    require(a['daily_arrival_rates'] == [80, 120, 180], 'Unexpected loads')
+    policies = ('manual_fifo', 'priority_only', 'automation_no_savings',
+                'automation_20pct', 'automation_40pct')
+    require(set(a['policies']) == set(policies), 'Unexpected policies')
+    rows = list(csv.DictReader(io.StringIO(raw.decode())))
+    require(len(rows) == report['replications'] == 450
+            and report['paired_replications_per_load'] == 30, 'Replication count mismatch')
+    grouped = {}
+    for r in rows:
+        key = (int(r['arrivals_per_day_assumed']), r['policy'], int(r['replication']))
+        require(key not in grouped, 'Duplicate replication')
+        grouped[key] = r
+        require(int(r['arrivals']) == int(r['completed']) + int(r['end_backlog']),
+                'Case conservation failure')
+        require(0 <= float(r['utilisation_pct']) <= 100.0000001, 'Capacity failure')
+        require(close(float(r['busy_hours']), float(r['utilisation_pct'])*8.4),
+                'Analyst-hour conservation failure')
+        require(sum(int(r[f'{s}_end_backlog']) for s in ('critical','high','review','monitor'))
+                == int(r['end_backlog']), 'Severity conservation failure')
+        require(0 <= int(r['critical_missed_due']) <= int(r['critical_due_by_horizon'])
+                <= int(r['arrivals']), 'Critical denominator failure')
+    expected = {(load, p, n) for load in (80,120,180) for p in policies for n in range(1,31)}
+    require(set(grouped) == expected, 'Replication grid mismatch')
+    summaries = {(r['arrivals_per_day_assumed'],r['policy']):r for r in report['results']}
+    require(len(report['results']) == len(summaries) == 15, 'Summary grid mismatch')
+    require(set(summaries) == {(l,p) for l,p,_ in expected}, 'Missing summary group')
+    def verify_ci(values, result):
+        avg = statistics.mean(values)
+        half = 2.04523*statistics.stdev(values)/math.sqrt(len(values))
+        require(all(close(result[k], v) for k,v in (('mean',avg),('ci95_low',avg-half),
+                ('ci95_high',avg+half))), 'Summary/replication interval mismatch')
+    for (load, policy), r in summaries.items():
+        arm = [grouped[load,policy,n] for n in range(1,31)]
+        base = [grouped[load,'manual_fifo',n] for n in range(1,31)]
+        require(all(x['arrivals'] == y['arrivals'] and x['seed'] == y['seed']
+                    for x,y in zip(arm,base,strict=True)), 'Paired workload mismatch')
+        require(close(r['arrivals_mean'],statistics.mean(int(x['arrivals']) for x in arm)),
+                'Arrival mean mismatch')
+        require(set(r['metrics']) == set(r['paired_difference_vs_manual']), 'Metric mismatch')
+        require({'completed','end_backlog','critical_missed_due_pct','utilisation_pct',
+                 'missed_due_pct','monitor_missed_due_pct','busy_hours','staffing_cost_gbp'}
+                <= set(r['metrics']), 'Required simulation metrics missing')
+        for metric, result in r['metrics'].items():
+            values = [float(x[metric]) for x in arm]
+            verify_ci(values,result)
+            verify_ci([x-float(y[metric]) for x,y in zip(values,base,strict=True)],
+                      r['paired_difference_vs_manual'][metric])
+    return [summaries[l,p] for l in (80,120,180) for p in policies]
+
+
+def collect(root, simulation_script):
+    report_path = root/'data/generated/stage11a/summary.json'
+    rep_path = root/'data/generated/stage11a/replications.csv'
+    raw_report = report_path.read_bytes()
+    report = json.loads(raw_report)
+    require(sha(simulation_script.read_bytes()) == report['script_sha256'],
+            'Simulation source differs from accepted receipt')
+    # Reuse the exact accepted source's evidence and Git snapshot verification.
+    sim = runpy.run_path(str(simulation_script))
+    before = sim['snapshot'](root)
+    require(before == report['checkpoint'], 'Repository differs from accepted simulation checkpoint')
+    inputs = sim['verify_inputs'](root)
+    require(inputs == report['inputs'], 'Simulation input chain changed')
+    results = validate_simulation(report, rep_path.read_bytes())
+    packets = []
+    for split in ('development','validation'):
+        p = root/f'data/generated/stage9a/{split}_evidence.jsonl'
+        for line in p.read_bytes().splitlines():
+            row = json.loads(line)
+            e, advice = row['evidence'], row['baseline_advice']
+            require(advice['packet_id'] == row['packet_id'] and advice['advisory_only'] is True
+                    and advice['financial_closure_authorised'] is False
+                    and advice['action'] == e['allowed_actions'][0]
+                    and advice['evidence_ids'] == e['evidence_ids'], 'Advisory scope mismatch')
+            packets.append({'id':row['packet_id'],'split':split,'item':e['item_id'],
+                            'transfer':e['transfer_id'],'reason':e['reason'],'severity':e['severity'],
+                            'run':e['run_id'],'decision':e['decision_hash'],'facts':e['facts'],
+                            'refs':e['evidence_ids'],'action':advice['action'],
+                            'recommendation':advice['recommendation']})
+    require(len(packets) == len({p['id'] for p in packets}) == 8025, 'Investigation count mismatch')
+    counts = Counter(p['severity'] for p in packets)
+    require(counts == {'CRITICAL':3160,'HIGH':807,'REVIEW':2957,'MONITOR':1101}, 'Severity mismatch')
+    model = json.loads((root/'data/generated/stage9c/comparison.json').read_bytes())
+    require(model['locked_evaluated'] is False and model['financial_closure_authorised'] == 0,
+            'Model policy mismatch')
+    for arm, expected in (('original',(10,6)),('revised',(12,4))):
+        r = model[arm]
+        require((r['accepted_candidates'],r['fallbacks']) == expected
+                and r['model_calls'] == 16 and r['baseline_agreements'] == 0,
+                'Unexpected model experiment result')
+    require(len(model['revised_diagnostics']) == 16
+            and all(r['raw_action'] == 'ESCALATE_FOR_REVIEW' for r in model['revised_diagnostics']),
+            'Unexpected revised model action distribution')
+    require(before == sim['snapshot'](root) and inputs == sim['verify_inputs'](root)
+            and raw_report == report_path.read_bytes()
+            and sha(rep_path.read_bytes()) == report['replications_sha256'], 'Input changed during build')
+    packets.sort(key=lambda p: (('CRITICAL','HIGH','REVIEW','MONITOR').index(p['severity']),p['split'],p['item']))
+    return {'scope':'verified synthetic snapshot, read-only', 'packets':packets,'severity':dict(counts),
+            'simulation':results,'assumptions':report['assumptions'],
+            'model':{k:model[k] for k in ('original','revised')},
+            'provenance':{'simulation_summary_sha256':sha(raw_report),
+                          'replications_sha256':report['replications_sha256'],
+                          'inputs':inputs,'checkpoint':before},
+            'validation':{'financial_cases':720,'advisory_probes':48150,'financial_failures':0,
+                          'advisory_failures':0,'locked_evaluated':False}}, sim, before
+
+
+HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>TransferOps Intelligence | Operations console</title>
+<style>
+:root{font-family:system-ui,-apple-system,sans-serif;color:#182c3c;background:#eef2f6;line-height:1.5}*{box-sizing:border-box}body{margin:0}header{background:#122b3b;color:#fff;padding:24px max(24px,calc((100vw - 1340px)/2));}header h1{margin:0;font-size:26px;letter-spacing:-.6px}header p{margin:4px 0;color:#b9ced7;font-size:14px}main{max-width:1380px;padding:24px;margin:auto}nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px}button,select,input{font:inherit;border:1px solid #b8c6d0;border-radius:7px;padding:9px 12px;background:white;color:#182c3c}button{cursor:pointer}button[aria-selected=true]{background:#155e63;color:white;border-color:#155e63}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #62b9c5;outline-offset:2px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:12px 0 20px}.card,.panel{background:#fff;border:1px solid #d5dfe7;border-radius:10px;padding:16px;box-shadow:0 1px 2px #102b3b08}.metric{font-size:27px;line-height:1.2;font-weight:700;letter-spacing:-.7px;font-variant-numeric:tabular-nums}.muted,small{color:#526b7d;font-size:13px}.label{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:#526b7d;font-weight:650}h2{font-size:22px;margin:0 0 6px}h3{font-size:17px;margin:0 0 10px}.note{padding:12px 15px;background:#e8f3f3;border-left:4px solid #287c82;border-radius:5px;margin:12px 0}.warning{background:#fff5e5;border-color:#bd741b}.split{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:16px}.filters{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}.filters label{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:650}.filters input{min-width:210px}.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid #e3e9ee;vertical-align:top}th{background:#f4f7fa;color:#526b7d}td.num{text-align:right;font-variant-numeric:tabular-nums}tr.selected{background:#e8f3f3}.tag{display:inline-block;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:700;background:#e3eaf0}.critical{color:#9a331c;background:#fbe7df}.high{color:#8c5907;background:#fff2d8}.bar{height:10px;background:#e8edf0;border-radius:5px;overflow:hidden;margin:5px 0 11px}.bar>div{height:100%;background:#247b80}.line{display:flex;justify-content:space-between;gap:12px;align-items:center}.pager{display:flex;justify-content:space-between;align-items:center;margin-top:14px;gap:8px}pre{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f9;padding:12px;border-radius:6px;max-height:280px;overflow:auto}.facts{overflow-wrap:anywhere}.amounts{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.amounts .card{padding:12px}.amounts .metric{font-size:20px}.smallbutton{padding:4px 8px;font-size:12px}.section[hidden]{display:none}.provenance{overflow-wrap:anywhere}footer{padding:20px;text-align:center;color:#526b7d;font-size:12px}@media(max-width:960px){.split{grid-template-columns:1fr}}@media(max-width:550px){main{padding:12px}.amounts{grid-template-columns:1fr}header{padding:18px}.metric{font-size:23px}}
+</style></head><body><header><h1>TransferOps Intelligence</h1><p>Transfer operations control centre · Synthetic, independent portfolio project</p></header><main>
+<nav aria-label="Dashboard pages"><button data-tab="overview" aria-selected="true">Overview</button><button data-tab="queue" aria-selected="false">Investigation explorer</button><button data-tab="simulation" aria-selected="false">Capacity lab</button><button data-tab="assurance" aria-selected="false">Model &amp; assurance</button></nav>
+<section id="overview" class="section"><h2>Operational snapshot</h2><p class="muted">Frozen development and validation investigation records. Counts are queue items, not unique customers or transfers.</p><div id="overviewCards" class="cards"></div><div class="split"><div class="panel"><h3>Investigation workload by severity</h3><div id="severityBars"></div></div><div class="panel"><h3>Operational control boundaries</h3><div class="note">Deterministic recommendations are the default. The local LLM is experimental only.</div><p>All investigation packets lack evidenced official transfer deadline clocks. Do not infer statutory or broker transfer deadlines from instruction-level settlement status.</p><p>Historical snapshot only. Live review history, new settlements and financial closure are not available in this offline console.</p><button id="explore">Explore critical investigations</button></div></div></section>
+<section id="queue" class="section" hidden><h2>Investigation explorer</h2><p class="muted">Read-only evidence explorer · exact decimal strings preserved · no financial or review actions</p><div class="filters"><label>Population<select id="split"><option value="all">All</option><option>development</option><option>validation</option></select></label><label>Severity<select id="severity"><option value="all">All</option><option>CRITICAL</option><option>HIGH</option><option>REVIEW</option><option>MONITOR</option></select></label><label>Reason<select id="reason"><option value="all">All</option></select></label><label>Search ID or reason<input id="search" type="search" placeholder="Transfer or item ID"></label></div><div class="split"><div class="panel"><div class="line"><h3>Investigation queue</h3><small id="resultCount" aria-live="polite"></small></div><div class="scroll"><table><thead><tr><th>Transfer</th><th>Severity</th><th>Reason</th><th>Evidence</th></tr></thead><tbody id="queueRows"></tbody></table></div><div class="pager"><button id="prev">Previous</button><small id="pageText"></small><button id="next">Next</button></div></div><div class="panel facts" id="detail" aria-live="polite"><h3>Select an investigation</h3><p>Inspect evidence, exact residuals and recommended action.</p></div></div></section>
+<section id="simulation" class="section" hidden><h2>Operations capacity lab</h2><div class="note warning">Assumption-based simulation, not realised savings. Four analysts, 30 working days, 7 productive hours/day, 30 paired replications. Targets are internal hypothetical investigation targets, not transfer deadlines.</div><div class="filters"><label>Investigations/day<select id="demand"><option>80</option><option selected>120</option><option>180</option></select></label><label>Selected policy<select id="policy"></select></label></div><div class="cards" id="simCards"></div><div class="split"><div class="panel"><h3>Mean end backlog by policy</h3><div id="simBars"></div></div><div class="panel"><h3>Paired comparison with manual FIFO</h3><div id="paired"></div><p class="muted">95% t intervals capture replication variability conditional on assumed inputs. They do not quantify real-world effectiveness uncertainty.</p></div></div><div class="panel" style="margin-top:16px"><h3>Policy comparison</h3><div class="scroll"><table><thead><tr><th>Policy</th><th>Completed</th><th>Backlog</th><th>All target misses</th><th>Critical misses</th><th>Monitor misses</th><th>Utilisation</th></tr></thead><tbody id="simRows"></tbody></table></div><p class="muted">Fixed staffing cost is identical across policies. Busy labour value is not cash savings. End backlog includes cases still awaiting external evidence.</p></div><details class="panel" style="margin-top:16px"><summary>Full simulation assumptions</summary><pre id="assumptions"></pre></details></section>
+<section id="assurance" class="section" hidden><h2>Model evaluation &amp; assurance</h2><div class="note warning">Model not promoted. Both experiments used the same 16 development cases. Zero preferred-action agreement; revised model escalated every case.</div><div id="modelCards" class="cards"></div><div class="split"><div class="panel"><h3>Original vs revised</h3><table><thead><tr><th>Metric</th><th>Original</th><th>Revised</th></tr></thead><tbody id="modelRows"></tbody></table></div><div class="panel"><h3>Validation scope</h3><p>720 separately constructed financial challenges passed. 48,150 invalid proposal probes rejected across 8,025 packets (six probes per packet).</p><p>17 of 101 registered scenario families partially touched by Stage 10A. Locked population not evaluated in these experiments. No external brokerage validation.</p><p>263 tests passed at Stage 9B; not rerun by this dashboard. Critical branch-coverage requirements remain open.</p></div></div><details class="panel provenance" style="margin-top:16px"><summary>Evidence fingerprints and Git checkpoint</summary><pre id="provenance"></pre></details></section>
+</main><footer>TransferOps Intelligence · Read-only local snapshot · No affiliation with a brokerage</footer>
+<script type="application/json" id="payload">__PAYLOAD__</script><script>
+'use strict';const D=JSON.parse(document.getElementById('payload').textContent);const $=id=>document.getElementById(id);const nf=new Intl.NumberFormat('en-GB',{maximumFractionDigits:1});const num=x=>nf.format(x);const fmt=x=>String(x).replaceAll('_',' ').toLowerCase();const policyNames={manual_fifo:'Manual FIFO',priority_only:'Priority only',automation_no_savings:'Automation, no savings',automation_20pct:'Automation, 20% reduction',automation_40pct:'Automation, 40% reduction'};function el(tag,text,cls){const x=document.createElement(tag);if(text!==undefined)x.textContent=text;if(cls)x.className=cls;return x}function card(label,value,caption){let x=el('div',undefined,'card');x.append(el('div',label,'label'),el('div',value,'metric'));if(caption)x.append(el('div',caption,'muted'));return x}function clear(id){$(id).replaceChildren();return $(id)}function bar(parent,name,value,max,display){let line=el('div',undefined,'line');line.append(el('span',name),el('strong',display));let b=el('div',undefined,'bar'),fill=el('div');fill.style.width=(max?Math.max(0,Math.min(100,value/max*100)):0)+'%';b.append(fill);parent.append(line,b)}function row(parent,values){let r=el('tr');for(let v of values)r.append(el('td',v));parent.append(r);return r}function tab(id){for(let s of document.querySelectorAll('.section'))s.hidden=s.id!==id;for(let b of document.querySelectorAll('nav button'))b.setAttribute('aria-selected',String(b.dataset.tab===id));if(id==='queue')renderQueue();}for(let b of document.querySelectorAll('nav button'))b.addEventListener('click',()=>tab(b.dataset.tab));$('explore').onclick=()=>{$('severity').value='CRITICAL';page=0;tab('queue')};
+let overview=clear('overviewCards');overview.append(card('Investigation items',num(D.packets.length),'Both operational populations'),card('Critical items',num(D.severity.CRITICAL),'Financial investigation queue'),card('Review items',num(D.severity.REVIEW),'Eligibility reviews'),card('Monitoring items',num(D.severity.MONITOR),'Pending or partial settlement'));for(let s of ['CRITICAL','HIGH','REVIEW','MONITOR'])bar($('severityBars'),s,D.severity[s],D.packets.length,num(D.severity[s])+' · '+(100*D.severity[s]/D.packets.length).toFixed(1)+'%');
+for(let r of [...new Set(D.packets.map(x=>x.reason))].sort()){let o=el('option',fmt(r));o.value=r;$('reason').append(o)}let page=0,selected=null;const size=20;function renderQueue(){let q=$('search').value.toLowerCase().trim(),s=$('split').value,v=$('severity').value,r=$('reason').value;let items=D.packets.filter(x=>(s==='all'||s===x.split)&&(v==='all'||v===x.severity)&&(r==='all'||r===x.reason)&&(!q||[x.transfer,x.item,x.id,x.reason,fmt(x.reason)].some(z=>z.toLowerCase().includes(q))));page=Math.min(page,Math.max(0,Math.ceil(items.length/size)-1));$('resultCount').textContent=num(items.length)+' matches';$('pageText').textContent=items.length?`${page*size+1}–${Math.min((page+1)*size,items.length)} of ${num(items.length)}`:'No results';$('prev').disabled=page===0;$('next').disabled=(page+1)*size>=items.length;let t=clear('queueRows');for(let x of items.slice(page*size,(page+1)*size)){let tr=el('tr');if(x.id===selected)tr.className='selected';let sev=el('td');sev.append(el('span',x.severity,'tag '+x.severity.toLowerCase()));let td=el('td'),b=el('button','Inspect','smallbutton');b.addEventListener('click',()=>{selected=x.id;detail(x);renderQueue()});td.append(b);tr.append(el('td',x.transfer),sev,el('td',fmt(x.reason)),td);t.append(tr)}if(!items.some(x=>x.id===selected)){selected=null;clear('detail').append(el('h3','Select an investigation'),el('p','Inspect evidence, exact residuals and recommended action.'))}}for(let id of ['split','severity','reason','search'])$(id).addEventListener(id==='search'?'input':'change',()=>{page=0;renderQueue()});$('prev').onclick=()=>{page--;renderQueue()};$('next').onclick=()=>{page++;renderQueue()};
+function detail(x){let p=clear('detail');p.append(el('h3',x.transfer),el('p',x.split+' · '+x.severity+' · '+fmt(x.reason),'muted'),el('div','Financial closure blocked. Read-only snapshot.','note warning'));let f=x.facts;p.append(el('p','Eligibility: '+fmt(f.eligibility)),el('p','Deadline clock: '+fmt(f.deadline_clock_status),'muted'));if(f.eligibility_reasons.length)p.append(el('pre',f.eligibility_reasons.join('\n')));let i=f.instruction;if(i){p.append(el('h3','Three-way reconciliation'),el('p',i.instruction_id+' · '+(i.instrument_id||i.currency)+' · '+i.unit,'muted'));let a=el('div',undefined,'amounts');for(let k of ['expected','external','internal'])a.append(card(k,i.amounts[k],i.unit));p.append(a);let t=el('table');for(let [k,label] of [['residual_external','Expected − external'],['residual_internal','Expected − internal'],['residual_cross','External − internal']])row(t,[label,i.amounts[k]+' '+i.unit]);p.append(t,el('h3','Recorded source deliveries'),el('pre',i.source_delivery_ids.join('\n')||'No recorded delivery references'));if(i.issues.length)p.append(el('pre',i.issues.join('\n')))}else p.append(el('p','Eligibility-level investigation; no instruction amounts.'));p.append(el('h3','Deterministic recommendation'),el('p',x.recommendation,'note'),el('h3','Evidence references'),el('pre',x.refs.join('\n')),el('h3','Identity and provenance'),el('pre','Packet: '+x.id+'\nItem: '+x.item+'\nRun: '+x.run+'\nDecision: '+x.decision))}
+for(let [k,v] of Object.entries(policyNames)){let o=el('option',v);o.value=k;$('policy').append(o)}$('policy').value='automation_20pct';function updateSim(){let rows=D.simulation.filter(r=>r.arrivals_per_day_assumed===Number($('demand').value));let chosen=rows.find(r=>r.policy===$('policy').value);let m=chosen.metrics,base=rows.find(r=>r.policy==='manual_fifo').metrics;let c=clear('simCards');c.append(card('Mean completions',num(m.completed.mean)),card('End backlog',num(m.end_backlog.mean)),card('Critical target misses',m.critical_missed_due_pct.mean.toFixed(2)+'%'),card('Analyst utilisation',m.utilisation_pct.mean.toFixed(2)+'%'));let b=clear('simBars');for(let r of rows)bar(b,policyNames[r.policy],r.metrics.end_backlog.mean,Math.max(...rows.map(x=>x.metrics.end_backlog.mean)),num(r.metrics.end_backlog.mean));let p=clear('paired');for(let [k,label] of [['completed','Additional completed cases'],['end_backlog','Change in backlog'],['utilisation_pct','Utilisation change (pp)']]){let x=chosen.paired_difference_vs_manual[k];p.append(el('div',label,'label'),el('div',num(x.mean),'metric'),el('p','95% interval: '+num(x.ci95_low)+' to '+num(x.ci95_high),'muted'))}let t=clear('simRows');for(let r of rows){let x=r.metrics;let tr=row(t,[policyNames[r.policy],num(x.completed.mean),num(x.end_backlog.mean),x.missed_due_pct.mean.toFixed(2)+'%',x.critical_missed_due_pct.mean.toFixed(2)+'%',x.monitor_missed_due_pct.mean.toFixed(2)+'%',x.utilisation_pct.mean.toFixed(2)+'%']);if(r.policy===chosen.policy)tr.className='selected'}}$('demand').onchange=updateSim;$('policy').onchange=updateSim;updateSim();$('assumptions').textContent=JSON.stringify(D.assumptions,null,2);let model=clear('modelCards');model.append(card('Actual model responses','32','16 unique development cases'),card('Revised acceptance','75%','12/16 permitted alternatives'),card('Preferred action agreement','0%','Both experiments'),card('Model status','Not promoted','Deterministic default'));let mt=clear('modelRows');for(let [k,label] of [['accepted_candidates','Accepted candidates'],['fallbacks','Fallbacks'],['baseline_agreements','Preferred-action agreement'],['median_elapsed_ms','Median latency (ms)'],['max_elapsed_ms','Maximum latency (ms)']])row(mt,[label,num(D.model.original[k]),num(D.model.revised[k])]);$('provenance').textContent=JSON.stringify(D.provenance,null,2);renderQueue();
+</script></body></html>'''
+
+
+def render(data):
+    # Avoid ending the data script element, even if evidence contains HTML.
+    payload = json.dumps(data, separators=(',',':'), ensure_ascii=True, allow_nan=False)
+    payload = payload.replace('&','\\u0026').replace('<','\\u003c').replace('>','\\u003e')
+    require(HTML.count('__PAYLOAD__') == 1, 'Template placeholder mismatch')
+    return HTML.replace('__PAYLOAD__',payload).encode()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root',type=Path,required=True)
+    parser.add_argument('--simulation-script',type=Path,required=True)
+    args = parser.parse_args()
+    root = args.root.resolve()
+    require(subprocess.check_output(['git','rev-parse','--show-toplevel'],cwd=root,text=True).strip()
+            == str(root), 'Wrong repository root')
+    data, sim, before = collect(root,args.simulation_script.resolve())
+    print('[PASS] Accepted evidence chain and 8,025 investigation identities verified')
+    print('[PASS] All 450 replication rows and 15 groups independently checked against summary intervals')
+    output = root/'data/generated/stage12a'
+    page = render(data)
+    receipt = {'version':'stage12a-offline-dashboard-v1','investigation_items':len(data['packets']),
+               'simulation_replications':450,'simulation_groups':15,'financial_writes':0,
+               'model_calls':0,'locked_evaluated':False,'dashboard_sha256':sha(page),
+               'generator_sha256':sha(Path(__file__).read_bytes()),'provenance':data['provenance']}
+    for name, raw in [('dashboard.html',page),('receipt.json',canonical(receipt))]:
+        path = output/name
+        require(path.resolve()==path,'Unexpected output path')
+        subprocess.run(['git','check-ignore','-q','--no-index',str(path.relative_to(root))],cwd=root,check=True)
+        sim['preserve'](path,raw)
+    require(before == sim['snapshot'](root), 'Repository changed')
+    print('[PASS] Generated dashboard and receipt excluded from Git; staged repository unchanged')
+    print('ALL STAGE 12A OFFLINE DASHBOARD BUILD CONTROLS PASSED')
+    print('Dashboard:', output/'dashboard.html')
+
+
+if __name__ == '__main__':
+    main()
